@@ -53,6 +53,11 @@ static cl::opt<unsigned> MaxPrefetchIterationsAhead(
     "max-prefetch-iters-ahead",
     cl::desc("Max number of iterations to prefetch ahead"), cl::Hidden);
 
+static cl::opt<unsigned> MemAccessStrengthThreshold(
+    "prefetch-mem-strength", cl::init(30),
+    cl::desc("High memory access strength will stop prefetch"), cl::Hidden);
+
+
 STATISTIC(NumPrefetches, "Number of prefetches inserted");
 
 namespace {
@@ -157,14 +162,18 @@ bool LoopDataPrefetch::isStrideLargeEnough(const SCEVAddRecExpr *AR,
   // No need to check if any stride goes.
   if (TargetMinStride <= 1)
     return true;
-
-  const auto *ConstStride = dyn_cast<SCEVConstant>(AR->getStepRecurrence(*SE));
-  // If MinStride is set, don't prefetch unless we can ensure that stride is
-  // larger.
-  if (!ConstStride)
-    return false;
-
-  unsigned AbsStride = std::abs(ConstStride->getAPInt().getSExtValue());
+  const SCEV *Stride = AR->getStepRecurrence(*SE);
+  unsigned AbsStride = 0U;
+  if (const auto *ConstStride = dyn_cast<SCEVConstant>(Stride)) {
+    AbsStride = std::abs(ConstStride->getAPInt().getSExtValue());
+  } else if (const auto *MultiStride = dyn_cast<SCEVMulExpr>(Stride)) {
+    // If AR is expression "A+B*n", check if B is large enough(assume n >= 2).
+    const auto *BaseStride =
+        dyn_cast<SCEVConstant>(MultiStride->getOperand(0));
+    if (BaseStride) {
+      AbsStride = std::abs(BaseStride->getAPInt().getSExtValue()) * 2;
+    }
+  }
   return TargetMinStride <= AbsStride;
 }
 
@@ -382,6 +391,13 @@ bool LoopDataPrefetch::runOnLoop(Loop *L) {
              << Prefetches.size() << " potential prefetch(es), "
              << "a minimum stride of " << TargetMinStride << ", "
              << (HasCall ? "calls" : "no calls") << ".\n");
+  // Too much memory access may overwrite prefetch result.
+  if (NumMemAccesses > MemAccessStrengthThreshold) {
+    LLVM_DEBUG(dbgs() << "Memory access strength of loop is too high, "
+               << "stop prefetch.\n");
+    return MadeChange;
+  }
+
 
   for (auto &P : Prefetches) {
     // Check if the stride of the accesses is large enough to warrant a
