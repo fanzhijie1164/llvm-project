@@ -198,6 +198,12 @@ static cl::opt<unsigned> VectorizeMemoryCheckThreshold(
     "vectorize-memory-check-threshold", cl::init(128), cl::Hidden,
     cl::desc("The maximum allowed number of runtime memory checks"));
 
+// Enable Loop-depth compensation when calculating TripCounts
+static cl::opt<bool> EnableDepthCompensation(
+    "enable-loop-depth-compensation", cl::init(false), cl::Hidden,
+    cl::desc(
+        "Enable Loop-depth compensation when calculating TripCounts"));
+
 // Option prefer-predicate-over-epilogue indicates that an epilogue is undesired,
 // that predication is preferred, and this lists all options. I.e., the
 // vectorizer will try to fold the tail-loop (epilogue) into the vector body
@@ -9797,6 +9803,19 @@ bool LoopVectorizePass::processLoop(Loop *L) {
   // Check the loop for a trip count threshold: vectorize loops with a tiny trip
   // count by optimizing for size, to minimize overheads.
   auto ExpectedTC = getSmallBestKnownTC(PSE, L);
+  if (EnableDepthCompensation && ExpectedTC && ExpectedTC->isFixed()) {
+    using TripCountTy = ElementCount::ScalarTy;
+    constexpr auto MaxTripCount = std::numeric_limits<TripCountTy>::max();
+    unsigned Shift = L->getLoopDepth() - 1;
+    TripCountTy TripCount = ExpectedTC->getFixedValue();
+    // Saturate if the depth-based shift would overflow the trip count.
+    if (Shift >= std::numeric_limits<TripCountTy>::digits ||
+        TripCount > (MaxTripCount >> Shift))
+      TripCount = MaxTripCount;
+    else
+      TripCount <<= Shift;
+    ExpectedTC = ElementCount::getFixed(TripCount);
+  }
   if (ExpectedTC && ExpectedTC->isFixed() &&
       ExpectedTC->getFixedValue() < TinyTripCountVectorThreshold) {
     LLVM_DEBUG(dbgs() << "LV: Found a loop with a very small trip count. "
