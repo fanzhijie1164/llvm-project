@@ -38,6 +38,8 @@ convertDriverVectorLibraryToVectorLibrary(llvm::driver::VectorLibrary VecLib) {
     return llvm::VectorLibrary::SLEEFGNUABI;
   case llvm::driver::VectorLibrary::ArmPL:
     return llvm::VectorLibrary::ArmPL;
+  case llvm::driver::VectorLibrary::FTMATH:
+    return llvm::VectorLibrary::FTMATH;
   case llvm::driver::VectorLibrary::AMDLIBM:
     return llvm::VectorLibrary::AMDLIBM;
   }

@@ -26,6 +26,7 @@ enum class VectorLibrary {
   SVML,             // Intel short vector math library.
   SLEEFGNUABI,      // SLEEF - SIMD Library for Evaluating Elementary Functions.
   ArmPL,            // Arm Performance Libraries.
+  FTMATH,           // Phytium Performance Library.
   AMDLIBM           // AMD Math Vector library.
 };
 

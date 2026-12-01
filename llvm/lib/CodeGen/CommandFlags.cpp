@@ -470,6 +470,8 @@ codegen::RegisterCodeGenFlags::RegisterCodeGenFlags() {
                      "SIMD Library for Evaluating Elementary Functions"),
           clEnumValN(VectorLibrary::ArmPL, "ArmPL",
                      "Arm Performance Libraries"),
+          clEnumValN(VectorLibrary::FTMATH, "FTMATH",
+                     "Phytium Performance Library"),
           clEnumValN(VectorLibrary::AMDLIBM, "AMDLIBM",
                      "AMD vector math library")));
   CGBINDOPT(VectorLibrary);
