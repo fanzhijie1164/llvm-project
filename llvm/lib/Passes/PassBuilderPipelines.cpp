@@ -232,7 +232,10 @@ static cl::opt<bool>
     EnableDFAJumpThreading("enable-dfa-jump-thread",
                            cl::desc("Enable DFA jump threading"),
                            cl::init(false), cl::Hidden);
-
+static cl::opt<bool>
+    EnableCustomizedPipeline("enable-customized-pipeline", cl::init(false),
+                             cl::Hidden, cl::ZeroOrMore,
+                             cl::desc("Enable the customization of pipelines"));
 static cl::opt<bool>
     EnableHotColdSplit("hot-cold-split",
                        cl::desc("Enable hot-cold splitting pass"));
@@ -798,6 +801,10 @@ PassBuilder::buildFunctionSimplificationPipeline(OptimizationLevel Level,
                                   .hoistCommonInsts(true)
                                   .sinkCommonInsts(true)));
   FPM.addPass(InstCombinePass());
+//fan
+  if (EnableCustomizedPipeline)
+    FPM.addPass(ReassociatePass());
+
   invokePeepholeEPCallbacks(FPM, Level);
 
   return FPM;
@@ -2230,6 +2237,13 @@ PassBuilder::buildLTODefaultPipeline(OptimizationLevel Level,
   // *All* loop passes must preserve it, in order to be able to use it.
   MainFPM.addPass(
       createFunctionToLoopPassAdaptor(std::move(LPM), /*UseMemorySSA=*/false));
+
+  if (EnableCustomizedPipeline)
+  MainFPM.addPass(createFunctionToLoopPassAdaptor(
+      LICMPass(PTO.LicmMssaOptCap, PTO.LicmMssaNoAccForPromotionCap,
+               /*AllowSpeculation=*/true),
+      /*USeMemorySSA=*/true));
+
 
   MainFPM.addPass(LoopDistributePass());
 
