@@ -284,6 +284,10 @@ static void parseCodeGenArgs(Fortran::frontend::CodeGenOptions &opts,
   if (args.getLastArg(clang::options::OPT_floop_interchange))
     opts.InterchangeLoops = 1;
 
+  opts.ReassociateLoopAccumulator =
+      args.hasFlag(clang::options::OPT_freassociate_loop_accumulator,
+                   clang::options::OPT_fno_reassociate_loop_accumulator, false);
+
   if (args.getLastArg(clang::options::OPT_fexperimental_loop_fusion))
     opts.FuseLoops = 1;
 

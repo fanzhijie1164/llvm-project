@@ -2834,6 +2834,12 @@ def fno_unsafe_math_optimizations : Flag<["-"], "fno-unsafe-math-optimizations">
   Group<f_Group>;
 def fassociative_math : Flag<["-"], "fassociative-math">, Visibility<[ClangOption, FlangOption]>, Group<f_Group>;
 def fno_associative_math : Flag<["-"], "fno-associative-math">, Visibility<[ClangOption, FlangOption]>, Group<f_Group>;
+def freassociate_loop_accumulator : Flag<["-"], "freassociate-loop-accumulator">,
+  Group<f_Group>, Visibility<[FlangOption, FC1Option]>,
+  HelpText<"Shorten floating-point loop accumulator dependencies when reassociation is allowed">;
+def fno_reassociate_loop_accumulator : Flag<["-"], "fno-reassociate-loop-accumulator">,
+  Group<f_Group>, Visibility<[FlangOption, FC1Option]>,
+  HelpText<"Disable floating-point loop accumulator reassociation">;
 def ffast_real_mod : Flag<["-"], "ffast-real-mod">,
   Group<f_Group>, Visibility<[FlangOption, FC1Option]>,
   HelpText<"Enable optimization of MOD for REAL types">;

@@ -846,6 +846,11 @@ static void addFloatingPointOptions(const Driver &D, const ArgList &Args,
       CmdArgs.push_back("-fno-fast-real-mod");
   }
 
+  if (const Arg *A = Args.getLastArg(
+          options::OPT_freassociate_loop_accumulator,
+          options::OPT_fno_reassociate_loop_accumulator))
+    A->render(Args, CmdArgs);
+
   if (!HonorINFs && !HonorNaNs && AssociativeMath && ReciprocalMath &&
       ApproxFunc && !SignedZeros &&
       (FPContract == "fast" || FPContract.empty())) {

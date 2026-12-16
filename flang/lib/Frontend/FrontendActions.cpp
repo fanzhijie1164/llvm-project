@@ -40,7 +40,10 @@
 #include "clang/Basic/FileManager.h"
 #include "clang/Basic/FileSystemOptions.h"
 #include "clang/Driver/DriverDiagnostic.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Analysis/RuntimeLibcallInfo.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
@@ -48,6 +51,7 @@
 #include "llvm/Bitcode/BitcodeWriterPass.h"
 #include "llvm/CodeGen/MachineOptimizationRemarkEmitter.h"
 #include "llvm/IR/DiagnosticPrinter.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/LLVMRemarkStreamer.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Verifier.h"
@@ -77,6 +81,70 @@
 #include <system_error>
 
 using namespace Fortran::frontend;
+
+namespace {
+class ReassociateLoopAccumulatorPass
+    : public llvm::PassInfoMixin<ReassociateLoopAccumulatorPass> {
+public:
+  llvm::PreservedAnalyses run(llvm::Function &function,
+                             llvm::FunctionAnalysisManager &analyses) {
+    auto &loops = analyses.getResult<llvm::LoopAnalysis>(function);
+    bool changed = false;
+    for (llvm::Loop *loop : loops.getLoopsInPreorder()) {
+      auto *header = loop->getHeader();
+      if (loop->getLoopLatch() != header)
+        continue;
+      for (llvm::PHINode &phi : header->phis())
+        changed |= reassociate(phi, header);
+    }
+    if (!changed)
+      return llvm::PreservedAnalyses::all();
+    llvm::PreservedAnalyses preserved;
+    preserved.preserveSet<llvm::CFGAnalyses>();
+    return preserved;
+  }
+
+private:
+  static bool reassociate(llvm::PHINode &phi, llvm::BasicBlock *header) {
+    if (!phi.getType()->isFloatingPointTy() || phi.getNumIncomingValues() != 2)
+      return false;
+    auto *backedge = phi.getIncomingValueForBlock(header);
+    llvm::SmallVector<llvm::BinaryOperator *, 8> adds;
+    llvm::SmallVector<llvm::Value *, 8> terms;
+    llvm::FastMathFlags flags = llvm::FastMathFlags::getFast();
+    llvm::Value *value = &phi;
+    while (value != backedge) {
+      if (!value->hasOneUse())
+        return false;
+      auto *add = llvm::dyn_cast<llvm::BinaryOperator>(*value->user_begin());
+      if (!add || add->getOpcode() != llvm::Instruction::FAdd ||
+          add->getParent() != header || !add->hasAllowReassoc())
+        return false;
+      terms.push_back(add->getOperand(add->getOperand(0) == value ? 1 : 0));
+      adds.push_back(add);
+      flags &= add->getFastMathFlags();
+      value = add;
+    }
+    if (adds.size() < 3)
+      return false;
+
+    // All terms dominate the backedge add. Summing them independently leaves
+    // only the final add on the loop-carried dependence chain.
+    auto *last = adds.back();
+    llvm::IRBuilder<> builder(last);
+    builder.SetCurrentDebugLocation(last->getDebugLoc());
+    builder.setFastMathFlags(flags);
+    llvm::Value *sum = terms.front();
+    for (llvm::Value *term : llvm::drop_begin(terms))
+      sum = builder.CreateFAdd(sum, term, "reassoc.sum");
+    value = builder.CreateFAdd(sum, &phi, "reassoc.acc");
+    last->replaceAllUsesWith(value);
+    for (auto *add : llvm::reverse(adds))
+      add->eraseFromParent();
+    return true;
+  }
+};
+} // namespace
 
 constexpr llvm::StringLiteral timingIdParse = "Parse";
 constexpr llvm::StringLiteral timingIdMLIRGen = "MLIR generation";
@@ -995,6 +1063,12 @@ void CodeGenAction::runOptimizationPipeline(llvm::raw_pwrite_stream &os) {
   pto.SLPVectorization = opts.VectorizeSLP;
 
   llvm::PassBuilder pb(targetMachine, pto, pgoOpt, &pic);
+  if (opts.ReassociateLoopAccumulator &&
+      ci.getInvocation().getLangOpts().AssociativeMath)
+    pb.registerVectorizerStartEPCallback(
+        [](llvm::FunctionPassManager &pm, llvm::OptimizationLevel) {
+          pm.addPass(ReassociateLoopAccumulatorPass());
+        });
 
   // Register plugin callbacks with PB.
   for (const std::unique_ptr<llvm::PassPlugin> &plugin : ci.getPassPlugins())
