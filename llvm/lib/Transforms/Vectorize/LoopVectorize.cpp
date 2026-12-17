@@ -352,6 +352,11 @@ static cl::opt<bool> ForceOrderedReductions(
     cl::desc("Enable the vectorisation of loops with in-order (strict) "
              "FP reductions"));
 
+static cl::opt<unsigned> EnableNestedReductionPenalty(
+      "enable-nested-reduction-penalty", cl::init(0), cl::Hidden, cl::ZeroOrMore,
+      cl::desc("Extra cost added to vectorization when nested reduction "
+               "pattern is detected"));
+
 static cl::opt<bool> PreferPredicatedReductionSelect(
     "prefer-predicated-reduction-select", cl::init(false), cl::Hidden,
     cl::desc(
@@ -1461,6 +1466,9 @@ public:
   bool isEpilogueVectorizationProfitable(const ElementCount VF,
                                          const unsigned IC) const;
 
+  /// Return the cached nested reduction penalty, computing it on first use.
+  InstructionCost getNestedReductionPenalty() const;
+
   /// Returns the execution time cost of an instruction for a given vector
   /// width. Vector width of one means scalar.
   InstructionCost getInstructionCost(Instruction *I, ElementCount VF);
@@ -1704,6 +1712,15 @@ private:
     }
     return Res;
   }
+
+  /// Cached penalty for nested reductions.
+  /// Used by the cost model to discourage vectorization when multiple
+  /// reductions are nested, as this typically increases dependency depth.
+  mutable std::optional<InstructionCost> NestedFPReductionPenalty;
+
+  /// Compute the cost penalty for nested reductions in the loop.
+  InstructionCost computeNestedReductionPenalty() const;
+
 
 public:
   /// The loop that we evaluate.
@@ -4201,6 +4218,87 @@ static bool hasReplicatorRegion(VPlan &Plan) {
                 [](auto *VPRB) { return VPRB->isReplicator(); });
 }
 
+  /// Compute the cost penalty for nested reductions in the loop.
+  InstructionCost
+  LoopVectorizationCostModel::computeNestedReductionPenalty() const {
+    const LoopVectorizationLegality::ReductionList &Reductions =
+        Legal->getReductionVars();
+    if (Reductions.empty())
+      return 0;
+
+    if (TheLoop->getLoopDepth() <= 1)
+      return 0;
+
+    // Require a well-formed loop with a preheader.
+    BasicBlock *Preheader = TheLoop->getLoopPreheader();
+    if (!Preheader)
+      return 0;
+
+    InstructionCost Penalty = 0;
+    unsigned MatchCount = 0;
+
+    for (auto &KV : Reductions) {
+      PHINode *PN = KV.first;
+      if (PN->getNumIncomingValues() != 2)
+        continue;
+
+      int PreIdx = PN->getBasicBlockIndex(Preheader);
+      if (PreIdx < 0)
+        continue;
+
+      // Skip reductions with constant initial values.
+      Value *InitV = PN->getIncomingValue(PreIdx);
+      if (isa<Constant>(InitV))
+        continue;
+
+      int BackIdx = 1 - PreIdx;
+      Value *BackV = PN->getIncomingValue(BackIdx);
+
+      // Expect a binary reduction operation using the PHI.
+      Instruction *BackI = dyn_cast<Instruction>(BackV);
+      if (!BackI || BackI->getNumOperands() != 2)
+        continue;
+
+    if (BackI->getOperand(0) != PN && BackI->getOperand(1) != PN)
+      continue;
+
+    // Identify the non-PHI operand of the reduction.
+    Value *OtherOp = (BackI->getOperand(0) == PN) ? BackI->getOperand(1)
+                                                  : BackI->getOperand(0);
+
+    Instruction *OtherI = dyn_cast<Instruction>(OtherOp);
+    if (!OtherI || OtherI->getNumOperands() != 2)
+      continue;
+
+    unsigned AllLoad = true;
+    for (Value *Op : OtherI->operands()) {
+      if (!isa<LoadInst>(Op)) {
+        AllLoad = false;
+        break;
+      }
+    }
+    if (!AllLoad)
+      continue;
+
+    ++MatchCount;
+
+    // Apply a higher penalty to the first match, smaller to subsequent ones.
+    if (MatchCount == 1) {
+      Penalty += EnableNestedReductionPenalty;
+    } else {
+      Penalty += EnableNestedReductionPenalty / 2;
+    }
+  }
+
+  return Penalty;
+}
+
+InstructionCost LoopVectorizationCostModel::getNestedReductionPenalty() const {
+  if (!NestedFPReductionPenalty)
+    NestedFPReductionPenalty = computeNestedReductionPenalty();
+  return *NestedFPReductionPenalty;
+}
+
 #ifndef NDEBUG
 VectorizationFactor LoopVectorizationPlanner::selectVectorizationFactor() {
   InstructionCost ExpectedCost = CM.expectedCost(ElementCount::getFixed(1));
@@ -4649,6 +4747,14 @@ LoopVectorizationPlanner::selectInterleaveCount(VPlan &Plan, ElementCount VF,
   // We used the distance for the interleave count.
   if (!Legal->isSafeForAnyVectorWidth())
     return 1;
+
+// Special handling for scalar IC: detect nested reductions and signal that
+// the scalar version IC=1.
+if (VF.isScalar() && EnableNestedReductionPenalty) {
+    InstructionCost Penalty = CM.getNestedReductionPenalty();
+    if (Penalty > 0)
+        return 1;
+}
 
   // We don't attempt to perform interleaving for loops with uncountable early
   // exits because the VPInstruction::AnyOf code cannot currently handle
@@ -7188,6 +7294,11 @@ VectorizationFactor LoopVectorizationPlanner::computeBestVF() {
     // evaluation.
     BestFactor.Cost = InstructionCost::getMax();
   }
+//fan
+  InstructionCost NestedPenalty = 0;
+  if (EnableNestedReductionPenalty) {
+    NestedPenalty = CM.getNestedReductionPenalty();
+  }
 
   for (auto &P : VPlans) {
     ArrayRef<ElementCount> VFs(P->vectorFactors().begin(),
@@ -7220,6 +7331,13 @@ VectorizationFactor LoopVectorizationPlanner::computeBestVF() {
       }
 
       InstructionCost Cost = cost(*P, VF);
+//fan
+      if (NestedPenalty > 0) {
+        LLVM_DEBUG(dbgs() << "LV: Apply nested reduction penalty " 
+                          << NestedPenalty << " to VF " << VF << "\n");
+        Cost += NestedPenalty;
+      }
+
       VectorizationFactor CurrentFactor(VF, Cost, ScalarCost);
 
       if (CM.shouldConsiderRegPressureForVF(VF) &&
