@@ -95,8 +95,11 @@ protected:
   DenseMap<std::pair<Value *, Value *>, PairMapValue> PairMap[NumBinaryOps];
 
   bool MadeChange;
+  bool PreserveSharedFPExpressions;
 
 public:
+  explicit ReassociatePass(bool PreserveSharedFPExpressions = false)
+      : PreserveSharedFPExpressions(PreserveSharedFPExpressions) {}
   LLVM_ABI PreservedAnalyses run(Function &F, FunctionAnalysisManager &);
 
 private:

@@ -801,9 +801,8 @@ PassBuilder::buildFunctionSimplificationPipeline(OptimizationLevel Level,
                                   .hoistCommonInsts(true)
                                   .sinkCommonInsts(true)));
   FPM.addPass(InstCombinePass());
-//fan
   if (EnableCustomizedPipeline)
-    FPM.addPass(ReassociatePass());
+    FPM.addPass(ReassociatePass(/*PreserveSharedFPExpressions=*/true));
 
   invokePeepholeEPCallbacks(FPM, Level);
 

@@ -995,6 +995,25 @@ static bool ShouldBreakUpSubtract(Instruction *Sub) {
   return false;
 }
 
+// A sum of already shared products can be subtracted with a single fsub.
+// Distributing the negation creates additional values since the products
+// still have other users, and can obscure common SLP operand patterns.
+static bool isSharedProductSum(Value *V, Value *OtherOperand) {
+  if (auto *Add = isReassociableOp(V, Instruction::FAdd))
+    return isSharedProductSum(Add->getOperand(0), OtherOperand) &&
+           isSharedProductSum(Add->getOperand(1), OtherOperand);
+  return V != OtherOperand && V->hasNUsesOrMore(2) &&
+         match(V, m_FMul(m_Value(), m_Value()));
+}
+
+static bool shouldPreserveSubtractionSum(Instruction *I) {
+  return I->getOpcode() == Instruction::FSub && I->hasOneUse() &&
+         isa<StoreInst>(*I->user_begin()) &&
+         isa<LoadInst>(I->getOperand(0)) &&
+         isReassociableOp(I->getOperand(1), Instruction::FAdd) &&
+         isSharedProductSum(I->getOperand(1), I->getOperand(0));
+}
+
 /// If we have (X-Y), and if either X is an add, or if this is only used by an
 /// add, transform this into (X+(0-Y)) to promote better reassociation.
 static BinaryOperator *BreakUpSubtract(Instruction *Sub,
@@ -2228,6 +2247,8 @@ void ReassociatePass::OptimizeInst(Instruction *I) {
     }
   } else if (I->getOpcode() == Instruction::FNeg ||
              I->getOpcode() == Instruction::FSub) {
+    if (PreserveSharedFPExpressions && shouldPreserveSubtractionSum(I))
+      return;
     if (ShouldBreakUpSubtract(I)) {
       Instruction *NI = BreakUpSubtract(I, RedoInsts);
       RedoInsts.insert(I);
@@ -2284,17 +2305,91 @@ void ReassociatePass::OptimizeInst(Instruction *I) {
   ReassociateExpression(BO);
 }
 
+// Return the number of additions on the path from the accumulator to the
+// root of the original sum. All interior nodes must be single-use additions.
+static unsigned getAccumulatorDepth(Value *V, PHINode *Accumulator) {
+  if (V == Accumulator)
+    return 0;
+  auto *Add = isReassociableOp(V, Instruction::FAdd);
+  if (!Add)
+    return 0;
+  for (Value *Op : Add->operands())
+    if (Op == Accumulator)
+      return 1;
+    else if (unsigned Depth = getAccumulatorDepth(Op, Accumulator))
+      return Depth + 1;
+  return 0;
+}
+
+// In a late pass, changing the order of distinct, shared products in an
+// accumulator can disrupt otherwise matching SLP trees. Only reorder these
+// sums when it shortens the loop-carried dependence.
+static PHINode *getSharedAccumulator(BinaryOperator *I,
+                                    ArrayRef<ValueEntry> Ops) {
+  if (I->getOpcode() != Instruction::FAdd || Ops.size() < 3)
+    return nullptr;
+
+  PHINode *Accumulator = nullptr;
+  SmallPtrSet<Value *, 8> Seen;
+  for (const ValueEntry &Entry : Ops) {
+    Value *V = Entry.Op;
+    if (!Seen.insert(V).second)
+      return nullptr;
+    if (auto *Phi = dyn_cast<PHINode>(V)) {
+      if (Accumulator || Phi->getParent() != I->getParent() ||
+          Phi->getBasicBlockIndex(I->getParent()) < 0 ||
+          Phi->getIncomingValueForBlock(I->getParent()) != I)
+        return nullptr;
+      Accumulator = Phi;
+    } else if (!V->hasNUsesOrMore(2) ||
+               !match(V, m_FMul(m_Value(), m_Value()))) {
+      return nullptr;
+    }
+  }
+  return Accumulator;
+}
+
+static bool shouldPreserveSharedAccumulator(
+    BinaryOperator *I, ArrayRef<ValueEntry> Ops, PHINode *Accumulator) {
+  auto AccumulatorIt = llvm::find_if(
+      Ops, [Accumulator](const ValueEntry &E) { return E.Op == Accumulator; });
+  if (AccumulatorIt == Ops.end())
+    return false;
+  unsigned AccumulatorIndex = AccumulatorIt - Ops.begin();
+  unsigned OldDepth = 0;
+  for (Value *Op : I->operands()) {
+    if (Op == Accumulator) {
+      OldDepth = 1;
+      break;
+    }
+    if (unsigned Depth = getAccumulatorDepth(Op, Accumulator)) {
+      OldDepth = Depth + 1;
+      break;
+    }
+  }
+  // RewriteExprTree consumes Ops in reverse order to form a left-deep tree.
+  unsigned NewDepth =
+      std::min(AccumulatorIndex + 1, unsigned(Ops.size() - 1));
+  return OldDepth && NewDepth >= OldDepth;
+}
+
 void ReassociatePass::ReassociateExpression(BinaryOperator *I) {
   // First, walk the expression tree, linearizing the tree, collecting the
   // operand information.
   SmallVector<RepeatedValue, 8> Tree;
   OverflowTracking Flags;
-  MadeChange |= LinearizeExprTree(I, Tree, RedoInsts, Flags);
+  bool LinearizationChanged = LinearizeExprTree(I, Tree, RedoInsts, Flags);
+  MadeChange |= LinearizationChanged;
   SmallVector<ValueEntry, 8> Ops;
   Ops.reserve(Tree.size());
   for (const RepeatedValue &E : Tree)
     Ops.append(E.second, ValueEntry(getRank(E.first), E.first));
 
+  PHINode *SharedAccumulator =
+      PreserveSharedFPExpressions && !LinearizationChanged
+          ? getSharedAccumulator(I, Ops)
+          : nullptr;
+  unsigned OriginalOperandCount = Ops.size();
   LLVM_DEBUG(dbgs() << "RAIn:\t"; PrintOps(I, Ops); dbgs() << '\n');
 
   // Now that we have linearized the tree to a list and have gathered all of
@@ -2480,6 +2575,9 @@ void ReassociatePass::ReassociateExpression(BinaryOperator *I) {
   }
   LLVM_DEBUG(dbgs() << "RAOut after CSE reorder:\t"; PrintOps(I, Ops);
              dbgs() << '\n');
+  if (SharedAccumulator && Ops.size() == OriginalOperandCount &&
+      shouldPreserveSharedAccumulator(I, Ops, SharedAccumulator))
+    return;
   // Now that we ordered and optimized the expressions, splat them back into
   // the expression tree, removing any unneeded nodes.
   RewriteExprTree(I, Ops, Flags);
