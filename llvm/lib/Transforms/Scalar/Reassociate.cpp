@@ -73,6 +73,10 @@ STATISTIC(NumChanged, "Number of insts reassociated");
 STATISTIC(NumAnnihil, "Number of expr tree annihilated");
 STATISTIC(NumFactor , "Number of multiplies factored");
 
+STATISTIC(NumFactorChecks, "Loop expressions checked for factoring");
+STATISTIC(NumFactorSkipped, "Loop expressions without profitable factoring");
+STATISTIC(NumFactorGroups, "Common factor groups extracted");
+
 static cl::opt<bool> SuppressFNeg(
     DEBUG_TYPE "-suppress-fneg", cl::Hidden, cl::init(false),
     cl::desc("Suppress splitting floating-point subtractions into fadd and "
@@ -1533,6 +1537,7 @@ Value *ReassociatePass::OptimizeXor(Instruction *I,
 
 namespace {
 struct ProductTerm {
+  Value *Product;
   SmallVector<Value *, 8> Factors;
   unsigned Invariants = 0;
 };
@@ -1574,7 +1579,8 @@ static bool analyzeCommonFactorsProfit(ArrayRef<Value *> Group,
 
 bool ReassociatePass::hasBenefitForLoop(
     ArrayRef<ValueEntry> Ops, Loop *CurLoop,
-    SmallVectorImpl<Value *> &BeneficialFactors) {
+    ExtractionPlan &Plan) {
+  ++NumFactorChecks;
   SmallVector<ProductTerm, 8> Terms;
   DenseMap<Value *, SmallVector<unsigned, 4>> FactorTerms;
   DenseMap<Value *, unsigned> NegativeCount;
@@ -1589,6 +1595,7 @@ bool ReassociatePass::hasBenefitForLoop(
     unsigned ID = Terms.size();
     Terms.emplace_back();
     ProductTerm &Term = Terms.back();
+    Term.Product = BO;
     FindSingleUseMultiplyFactors(BO, Term.Factors);
     for (Value *F : Term.Factors) {
       Term.Invariants += CurLoop->isLoopInvariant(F);
@@ -1649,9 +1656,13 @@ bool ReassociatePass::hasBenefitForLoop(
           F = ConstantFP::get(CF->getContext(), AF);
         }
       }
-      BeneficialFactors.push_back(F);
+      Plan.Factors.push_back(F);
     }
-    return true;
+    for (unsigned ID : IDs)
+      Plan.Products.insert(Terms[ID].Product);
+    LLVM_DEBUG(dbgs() << "Selected " << Group.size() << " factors across "
+                      << Plan.Products.size() << " products\n");
+    return Plan.Products.size() >= 2;
   }
   return false;
 }
@@ -1817,21 +1828,18 @@ Value *ReassociatePass::OptimizeAdd(Instruction *I,
 
   // If any factor occurred more than one time, we can pull it out.
   if (MaxOcc > 1) {
-    SmallVector<Value *, 4> BeneficialFactors;
-    if (LI)
-      if (Loop *CurLoop = LI->getLoopFor(I->getParent()))
-        if (!hasBenefitForLoop(Ops, CurLoop, BeneficialFactors))
-          return nullptr;
-    if (BeneficialFactors.empty())
+    ExtractionPlan Plan;
+    Loop *CurLoop = LI ? LI->getLoopFor(I->getParent()) : nullptr;
+    if (CurLoop && !hasBenefitForLoop(Ops, CurLoop, Plan)) {
+      ++NumFactorSkipped;
+      LLVM_DEBUG(dbgs() << "Skip loop factoring: " << *I << '\n');
+      return nullptr;
+    }
+    auto &BeneficialFactors = Plan.Factors;
+    if (!CurLoop)
       BeneficialFactors.push_back(MaxOccVal);
-    LLVM_DEBUG(dbgs() << "\nFACTORING [" << MaxOcc << "]: " << *MaxOccVal
-                      << '\n');
-    ++NumFactor;
 
-    // Create a new instruction that uses the MaxOccVal twice.  If we don't do
-    // this, we could otherwise run into situations where removing a factor
-    // from an expression will drop a use of maxocc, and this can cause
-    // RemoveFactorFromExpression on successive values to behave differently.
+    // Keep use counts stable while removing each selected factor.
     SmallVector<Instruction *, 4> DummyInsts;
     for (Value *F : BeneficialFactors)
       DummyInsts.push_back(I->getType()->isIntOrIntVectorTy()
@@ -1846,6 +1854,8 @@ Value *ReassociatePass::OptimizeAdd(Instruction *I,
       if (!BOp)
         continue;
 
+      if (CurLoop && !Plan.Products.contains(BOp))
+        continue;
       if (Value *V = RemoveFactorFromExpression(Ops[i].Op, BeneficialFactors,
                                                 I->getDebugLoc())) {
         // The factorized operand may occur several times.  Convert them all in
@@ -1865,6 +1875,11 @@ Value *ReassociatePass::OptimizeAdd(Instruction *I,
     for (Instruction *Dummy : DummyInsts)
       Dummy->deleteValue();
 
+    if (NewMulOps.empty())
+      return nullptr;
+    ++NumFactor;
+    if (BeneficialFactors.size() > 1)
+      ++NumFactorGroups;
     unsigned NumAddedValues = NewMulOps.size();
     Value *V = EmitAddTreeOfValues(I, NewMulOps);
 

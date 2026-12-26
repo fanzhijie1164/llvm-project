@@ -128,8 +128,12 @@ private:
                      SmallVectorImpl<reassociate::ValueEntry> &Ops);
   Value *RemoveFactorFromExpression(Value *V, ArrayRef<Value *> Group,
                                     DebugLoc DL);
+  struct ExtractionPlan {
+    SmallVector<Value *, 4> Factors;
+    SmallPtrSet<Value *, 8> Products;
+  };
   bool hasBenefitForLoop(ArrayRef<reassociate::ValueEntry> Ops, Loop *CurLoop,
-                         SmallVectorImpl<Value *> &BeneficialFactors);
+                         ExtractionPlan &Plan);
   void EraseInst(Instruction *I);
   void RecursivelyEraseDeadInsts(Instruction *I, OrderedSet &Insts);
   void OptimizeInst(Instruction *I, LoopInfo *LI);
