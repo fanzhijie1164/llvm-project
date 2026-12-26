@@ -28,7 +28,10 @@
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/BasicAliasAnalysis.h"
+#include "llvm/Analysis/ScalarEvolution.h"
+#include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/GlobalsModRef.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -69,6 +72,7 @@ namespace llvm {
 struct ReassociateContext {
   LoopInfo &LI;
   TargetTransformInfo &TTI;
+  DenseMap<const Loop *, unsigned> Trips;
 };
 } // namespace llvm
 
@@ -1556,7 +1560,8 @@ static int64_t analyzeCommonFactorsProfit(ArrayRef<Value *> Group,
                                        ArrayRef<ProductTerm> Terms,
                                        ArrayRef<unsigned> TermIDs,
                                        Loop *CurLoop, bool OtherInvariant,
-                                       int64_t MulCost, int64_t AddCost) {
+                                       int64_t MulCost, int64_t AddCost,
+                                       const ReassociateContext &Ctx) {
   auto Hoist = [](unsigned N) { return N ? N - 1 : 0; };
   unsigned GroupInvariants = 0;
   for (Value *F : Group)
@@ -1583,7 +1588,35 @@ static int64_t analyzeCommonFactorsProfit(ArrayRef<Value *> Group,
                           Hoist(AfterAdd) * AddCost;
   LLVM_DEBUG(dbgs() << "Common factor savings before/after extraction: "
                     << BeforeSavings << " / " << AfterSavings << '\n');
-  return int64_t(AfterSavings) - BeforeSavings;
+  // Each eliminated multiply saves work on every iteration. Hoisting
+  // still pays for one evaluation per invocation of the loop.
+  int64_t Trips = Ctx.Trips.lookup(CurLoop);
+  if (!Trips)
+    return AfterSavings - BeforeSavings;
+  Trips = std::min<int64_t>(Trips, 1024);
+  int64_t Removed = (TermIDs.size() - 1) * Group.size() * MulCost;
+  int64_t Savings = (Trips - 1) * (AfterSavings - BeforeSavings) + Removed;
+  Loop *Parent = CurLoop->getParentLoop();
+  if (!Parent)
+    return Savings;
+
+  // Account for invariant products that can also cross the outer loop.
+  // Normalize an unknown outer trip count to the steady-state cost.
+  auto OuterCount = [&](ArrayRef<Value *> Factors) -> unsigned {
+    return llvm::count_if(Factors, [&](Value *V) {
+      return Parent->isLoopInvariant(V);
+    });
+  };
+  unsigned Shared = OuterCount(Group);
+  int64_t Delta = Hoist(Shared);
+  for (unsigned ID : TermIDs) {
+    unsigned Count = OuterCount(Terms[ID].Factors);
+    Delta += int64_t(Hoist(Count - Shared)) - Hoist(Count);
+  }
+  int64_t OuterTrips = std::min(Ctx.Trips.lookup(Parent), 1024u);
+  if (!OuterTrips)
+    return Savings + Delta * MulCost;
+  return Savings * OuterTrips + (OuterTrips - 1) * Delta * MulCost;
 }
 
 bool ReassociatePass::hasBenefitForLoop(
@@ -1656,7 +1689,7 @@ bool ReassociatePass::hasBenefitForLoop(
       MatchedInvariants += Terms[ID].Invariants == Terms[ID].Factors.size();
     int64_t Score = analyzeCommonFactorsProfit(
         Group, Terms, IDs, CurLoop, InvariantTerms > MatchedInvariants,
-        MulCost, AddCost);
+        MulCost, AddCost, Ctx);
     if (Score > Best || (Score >= 0 && Score == Best &&
                          Group.size() > BestGroup.size())) {
       Best = Score;
@@ -2793,9 +2826,16 @@ ReassociatePass::BuildPairMap(ReversePostOrderTraversal<Function *> &RPOT) {
 PreservedAnalyses ReassociatePass::run(Function &F,
                                        FunctionAnalysisManager &AM) {
   std::optional<ReassociateContext> Context;
-  if (ReassocCommonFactorExtractionCheck)
+  if (ReassocCommonFactorExtractionCheck) {
     Context.emplace(ReassociateContext{AM.getResult<LoopAnalysis>(F),
-                                       AM.getResult<TargetIRAnalysis>(F)});
+                                       AM.getResult<TargetIRAnalysis>(F), {}});
+    // Snapshot trip counts before reassociation changes the analyzed IR.
+    if (!Context->LI.empty()) {
+      auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
+      for (Loop *L : Context->LI.getLoopsInPreorder())
+        Context->Trips[L] = SE.getSmallConstantTripCount(L);
+    }
+  }
   auto *Ctx = Context ? &*Context : nullptr;
   // Get the functions basic blocks in Reverse Post Order. This order is used by
   // BuildRankMap to pre calculate ranks correctly. It also excludes dead basic
@@ -2896,6 +2936,9 @@ public:
       DummyFAM.registerPass([] { return DominatorTreeAnalysis(); });
       DummyFAM.registerPass([] { return LoopAnalysis(); });
       DummyFAM.registerPass([] { return TargetIRAnalysis(); });
+      DummyFAM.registerPass([] { return TargetLibraryAnalysis(); });
+      DummyFAM.registerPass([] { return AssumptionAnalysis(); });
+      DummyFAM.registerPass([] { return ScalarEvolutionAnalysis(); });
     }
     auto PA = Impl.run(F, DummyFAM);
     return !PA.areAllPreserved();

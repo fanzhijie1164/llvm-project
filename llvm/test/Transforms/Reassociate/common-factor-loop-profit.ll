@@ -1,3 +1,4 @@
+; RUN: opt < %s -passes='reassociate,loop-mssa(licm)' -verify-each -reassociate-common-factor-extraction-check -S | FileCheck %s --check-prefix=LICM
 ; RUN: opt < %s -passes=reassociate -S -o %t
 ; RUN: opt < %s -passes=reassociate -reassociate-common-factor-extraction-check=false -S | diff %t -
 ; RUN: opt < %s -passes=reassociate -S | FileCheck %s --check-prefix=DEFAULT
@@ -185,3 +186,39 @@ exit:
 ; CHECK-LABEL: @vector_fp(
 ; CHECK: [[VADD:%.*]] = fadd reassoc nsz <2 x double> %c, %b
 ; CHECK: fmul reassoc nsz <2 x double> [[VADD]], %a
+
+define i32 @nested(i32 %a, ptr %out, i32 %n) {
+entry:
+  br label %outer
+outer:
+  %j = phi i32 [ 0, %entry ], [ %jn, %latch ]
+  br label %inner
+inner:
+  %i = phi i32 [ 0, %outer ], [ %in, %inner ]
+  %aj = mul i32 %a, %j
+  %ai = mul i32 %a, %i
+  %sum = add i32 %aj, %ai
+  %res = add i32 %sum, 16
+  store volatile i32 %res, ptr %out
+  %in = add nuw i32 %i, 1
+  %more = icmp ult i32 %in, 8
+  br i1 %more, label %inner, label %latch
+latch:
+  %jn = add i32 %j, 1
+  %again = icmp ult i32 %jn, %n
+  br i1 %again, label %outer, label %exit
+exit:
+  ret i32 %res
+}
+; CHECK-LABEL: @nested(
+; CHECK: [[AJ:%.*]] = mul i32 %j, %a
+; CHECK: [[AI:%.*]] = mul i32 %i, %a
+; CHECK: [[INV:%.*]] = add i32 [[AJ]], 16
+; CHECK: add i32 [[INV]], [[AI]]
+; LICM-LABEL: @nested(
+; LICM: outer:
+; LICM: [[AJ:%.*]] = mul i32 %j, %a
+; LICM: [[SUM:%.*]] = add i32 [[AJ]], 16
+; LICM: inner:
+; LICM: [[AI:%.*]] = mul i32 %i, %a
+; LICM: add i32 [[SUM]], [[AI]]
