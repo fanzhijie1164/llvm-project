@@ -44,6 +44,7 @@
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Operator.h"
+#include "llvm/IR/PassInstrumentation.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/Type.h"
@@ -1123,34 +1124,73 @@ Value *ReassociatePass::RemoveFactorFromExpression(Value *V,
     Factors.append(E.second, ValueEntry(getRank(E.first), E.first));
 
   bool NeedsNegate = false;
-  SmallVector<unsigned, 4> Matches;
-  for (Value *Factor : Group) {
-    Value *Negated = nullptr;
-    if (auto *CI = dyn_cast<ConstantInt>(Factor))
-      Negated = ConstantInt::get(CI->getContext(), -CI->getValue());
-    else if (auto *CF = dyn_cast<ConstantFP>(Factor)) {
-      APFloat F(CF->getValueAPF());
-      F.changeSign();
-      Negated = ConstantFP::get(CF->getContext(), F);
-    }
-    unsigned Index = 0;
-    for (; Index != Factors.size(); ++Index) {
-      Value *Op = Factors[Index].Op;
-      if (Op == Factor || (Negated && Op == Negated)) {
-        NeedsNegate ^= Op != Factor;
+  if (Group.size() == 1) {
+    Value *Factor = Group.front();
+    bool FoundFactor = false;
+    for (unsigned i = 0, e = Factors.size(); i != e; ++i) {
+      if (Factors[i].Op == Factor) {
+        FoundFactor = true;
+        Factors.erase(Factors.begin()+i);
         break;
       }
+
+      // If this is a negative version of this factor, remove it.
+      if (ConstantInt *FC1 = dyn_cast<ConstantInt>(Factor)) {
+        if (ConstantInt *FC2 = dyn_cast<ConstantInt>(Factors[i].Op))
+          if (FC1->getValue() == -FC2->getValue()) {
+            FoundFactor = NeedsNegate = true;
+            Factors.erase(Factors.begin()+i);
+            break;
+          }
+      } else if (ConstantFP *FC1 = dyn_cast<ConstantFP>(Factor)) {
+        if (ConstantFP *FC2 = dyn_cast<ConstantFP>(Factors[i].Op)) {
+          const APFloat &F1 = FC1->getValueAPF();
+          APFloat F2(FC2->getValueAPF());
+          F2.changeSign();
+          if (F1 == F2) {
+            FoundFactor = NeedsNegate = true;
+            Factors.erase(Factors.begin() + i);
+            break;
+          }
+        }
+      }
     }
-    if (Index == Factors.size() || Factors.size() == Group.size() ||
-        llvm::is_contained(Matches, Index)) {
+
+    if (!FoundFactor) {
+      // Make sure to restore the operands to the expression tree.
       RewriteExprTree(BO, Factors, Flags);
       return nullptr;
     }
-    Matches.push_back(Index);
+  } else {
+    SmallVector<unsigned, 4> Matches;
+    for (Value *Factor : Group) {
+      Value *Negated = nullptr;
+      if (auto *CI = dyn_cast<ConstantInt>(Factor))
+        Negated = ConstantInt::get(CI->getContext(), -CI->getValue());
+      else if (auto *CF = dyn_cast<ConstantFP>(Factor)) {
+        APFloat F(CF->getValueAPF());
+        F.changeSign();
+        Negated = ConstantFP::get(CF->getContext(), F);
+      }
+      unsigned Index = 0;
+      for (; Index != Factors.size(); ++Index) {
+        Value *Op = Factors[Index].Op;
+        if (Op == Factor || (Negated && Op == Negated)) {
+          NeedsNegate ^= Op != Factor;
+          break;
+        }
+      }
+      if (Index == Factors.size() || Factors.size() == Group.size() ||
+          llvm::is_contained(Matches, Index)) {
+        RewriteExprTree(BO, Factors, Flags);
+        return nullptr;
+      }
+      Matches.push_back(Index);
+    }
+    llvm::sort(Matches);
+    for (unsigned Index : llvm::reverse(Matches))
+      Factors.erase(Factors.begin() + Index);
   }
-  llvm::sort(Matches);
-  for (unsigned Index : llvm::reverse(Matches))
-    Factors.erase(Factors.begin() + Index);
 
   BasicBlock::iterator InsertPt = ++BO->getIterator();
 
@@ -2794,6 +2834,11 @@ public:
       return false;
 
     FunctionAnalysisManager DummyFAM;
+    if (ReassocCommonFactorExtractionCheck) {
+      DummyFAM.registerPass([] { return PassInstrumentationAnalysis(); });
+      DummyFAM.registerPass([] { return DominatorTreeAnalysis(); });
+      DummyFAM.registerPass([] { return LoopAnalysis(); });
+    }
     auto PA = Impl.run(F, DummyFAM);
     return !PA.areAllPreserved();
   }
