@@ -71,6 +71,11 @@ STATISTIC(NumChanged, "Number of insts reassociated");
 STATISTIC(NumAnnihil, "Number of expr tree annihilated");
 STATISTIC(NumFactor , "Number of multiplies factored");
 
+static cl::opt<bool> SuppressFNeg(
+    DEBUG_TYPE "-suppress-fneg", cl::Hidden, cl::init(false),
+    cl::desc("Suppress splitting floating-point subtractions into fadd and "
+             "fneg during reassociation"));
+
 static cl::opt<bool>
     UseCSELocalOpt(DEBUG_TYPE "-use-cse-local",
                    cl::desc("Only reorder expressions within a basic block "
@@ -2228,7 +2233,7 @@ void ReassociatePass::OptimizeInst(Instruction *I) {
     }
   } else if (I->getOpcode() == Instruction::FNeg ||
              I->getOpcode() == Instruction::FSub) {
-    if (ShouldBreakUpSubtract(I)) {
+    if (!SuppressFNeg && ShouldBreakUpSubtract(I)) {
       Instruction *NI = BreakUpSubtract(I, RedoInsts);
       RedoInsts.insert(I);
       MadeChange = true;
