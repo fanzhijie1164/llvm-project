@@ -31,6 +31,7 @@
 #include "llvm/Analysis/BasicAliasAnalysis.h"
 #include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/GlobalsModRef.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Argument.h"
 #include "llvm/IR/BasicBlock.h"
@@ -75,6 +76,13 @@ static cl::opt<bool> SuppressFNeg(
     DEBUG_TYPE "-suppress-fneg", cl::Hidden, cl::init(false),
     cl::desc("Suppress splitting floating-point subtractions into fadd and "
              "fneg during reassociation"));
+
+static cl::opt<bool> ReassocCommonFactorExtractionCheck(
+    "reassociate-common-factor-extraction-check",
+    cl::desc("Analyze whether extracting common factors yields benefits; if "
+             "beneficial, return the factor; otherwise, attempt to find a "
+             "beneficial factor"),
+    cl::init(false), cl::ZeroOrMore, cl::Hidden);
 
 static cl::opt<bool>
     UseCSELocalOpt(DEBUG_TYPE "-use-cse-local",
@@ -1099,7 +1107,8 @@ static Value *EmitAddTreeOfValues(Instruction *I,
 /// remove Factor from the tree and return the new tree.
 /// If new instructions are inserted to generate this tree, DL should be used
 /// as the DebugLoc for these instructions.
-Value *ReassociatePass::RemoveFactorFromExpression(Value *V, Value *Factor,
+Value *ReassociatePass::RemoveFactorFromExpression(Value *V,
+                                                   ArrayRef<Value *> Group,
                                                    DebugLoc DL) {
   BinaryOperator *BO = isReassociableOp(V, Instruction::Mul, Instruction::FMul);
   if (!BO)
@@ -1113,42 +1122,35 @@ Value *ReassociatePass::RemoveFactorFromExpression(Value *V, Value *Factor,
   for (const RepeatedValue &E : Tree)
     Factors.append(E.second, ValueEntry(getRank(E.first), E.first));
 
-  bool FoundFactor = false;
   bool NeedsNegate = false;
-  for (unsigned i = 0, e = Factors.size(); i != e; ++i) {
-    if (Factors[i].Op == Factor) {
-      FoundFactor = true;
-      Factors.erase(Factors.begin()+i);
-      break;
+  SmallVector<unsigned, 4> Matches;
+  for (Value *Factor : Group) {
+    Value *Negated = nullptr;
+    if (auto *CI = dyn_cast<ConstantInt>(Factor))
+      Negated = ConstantInt::get(CI->getContext(), -CI->getValue());
+    else if (auto *CF = dyn_cast<ConstantFP>(Factor)) {
+      APFloat F(CF->getValueAPF());
+      F.changeSign();
+      Negated = ConstantFP::get(CF->getContext(), F);
     }
-
-    // If this is a negative version of this factor, remove it.
-    if (ConstantInt *FC1 = dyn_cast<ConstantInt>(Factor)) {
-      if (ConstantInt *FC2 = dyn_cast<ConstantInt>(Factors[i].Op))
-        if (FC1->getValue() == -FC2->getValue()) {
-          FoundFactor = NeedsNegate = true;
-          Factors.erase(Factors.begin()+i);
-          break;
-        }
-    } else if (ConstantFP *FC1 = dyn_cast<ConstantFP>(Factor)) {
-      if (ConstantFP *FC2 = dyn_cast<ConstantFP>(Factors[i].Op)) {
-        const APFloat &F1 = FC1->getValueAPF();
-        APFloat F2(FC2->getValueAPF());
-        F2.changeSign();
-        if (F1 == F2) {
-          FoundFactor = NeedsNegate = true;
-          Factors.erase(Factors.begin() + i);
-          break;
-        }
+    unsigned Index = 0;
+    for (; Index != Factors.size(); ++Index) {
+      Value *Op = Factors[Index].Op;
+      if (Op == Factor || (Negated && Op == Negated)) {
+        NeedsNegate ^= Op != Factor;
+        break;
       }
     }
+    if (Index == Factors.size() || Factors.size() == Group.size() ||
+        llvm::is_contained(Matches, Index)) {
+      RewriteExprTree(BO, Factors, Flags);
+      return nullptr;
+    }
+    Matches.push_back(Index);
   }
-
-  if (!FoundFactor) {
-    // Make sure to restore the operands to the expression tree.
-    RewriteExprTree(BO, Factors, Flags);
-    return nullptr;
-  }
+  llvm::sort(Matches);
+  for (unsigned Index : llvm::reverse(Matches))
+    Factors.erase(Factors.begin() + Index);
 
   BasicBlock::iterator InsertPt = ++BO->getIterator();
 
@@ -1489,11 +1491,137 @@ Value *ReassociatePass::OptimizeXor(Instruction *I,
   return nullptr;
 }
 
+namespace {
+struct ProductTerm {
+  SmallVector<Value *, 8> Factors;
+  unsigned Invariants = 0;
+};
+} // end anonymous namespace
+
+static bool analyzeCommonFactorsProfit(ArrayRef<Value *> Group,
+                                       ArrayRef<ProductTerm> Terms,
+                                       ArrayRef<unsigned> TermIDs,
+                                       Loop *CurLoop, bool OtherInvariant) {
+  constexpr unsigned MulCost = 3, AddCost = 1;
+  auto Hoist = [](unsigned N) { return N ? N - 1 : 0; };
+  unsigned GroupInvariants = 0;
+  for (Value *F : Group)
+    GroupInvariants += CurLoop->isLoopInvariant(F);
+  unsigned BeforeMul = 0, BeforeAdd = 0, AfterMul = Hoist(GroupInvariants);
+  unsigned AfterAdd = 0;
+  for (unsigned ID : TermIDs) {
+    const ProductTerm &Term = Terms[ID];
+    if (Term.Factors.size() <= Group.size())
+      return false;
+    BeforeMul += Hoist(Term.Invariants);
+    BeforeAdd += Term.Invariants == Term.Factors.size();
+    unsigned Remaining = Term.Invariants - GroupInvariants;
+    AfterMul += Hoist(Remaining);
+    AfterAdd += Remaining == Term.Factors.size() - Group.size();
+  }
+  if (BeforeAdd == TermIDs.size())
+    return true;
+  unsigned BeforeSavings = BeforeMul * MulCost + Hoist(BeforeAdd) * AddCost;
+  if (OtherInvariant && BeforeAdd)
+    BeforeSavings += AddCost;
+  unsigned AfterSavings = ((TermIDs.size() - 1) * Group.size() + AfterMul) *
+                              MulCost +
+                          Hoist(AfterAdd) * AddCost;
+  LLVM_DEBUG(dbgs() << "Common factor savings before/after extraction: "
+                    << BeforeSavings << " / " << AfterSavings << '\n');
+  return AfterSavings >= BeforeSavings;
+}
+
+bool ReassociatePass::hasBenefitForLoop(
+    ArrayRef<ValueEntry> Ops, Loop *CurLoop,
+    SmallVectorImpl<Value *> &BeneficialFactors) {
+  SmallVector<ProductTerm, 8> Terms;
+  DenseMap<Value *, SmallVector<unsigned, 4>> FactorTerms;
+  DenseMap<Value *, unsigned> NegativeCount;
+  SmallVector<Value *, 8> Candidates;
+  unsigned InvariantTerms = 0;
+  for (const ValueEntry &Op : Ops) {
+    auto *BO = isReassociableOp(Op.Op, Instruction::Mul, Instruction::FMul);
+    if (!BO) {
+      InvariantTerms += CurLoop->isLoopInvariant(Op.Op);
+      continue;
+    }
+    unsigned ID = Terms.size();
+    Terms.emplace_back();
+    ProductTerm &Term = Terms.back();
+    FindSingleUseMultiplyFactors(BO, Term.Factors);
+    for (Value *F : Term.Factors) {
+      Term.Invariants += CurLoop->isLoopInvariant(F);
+      Value *Key = F;
+      if (auto *CI = dyn_cast<ConstantInt>(F)) {
+        if (CI->isNegative() && !CI->isMinValue(true))
+          Key = ConstantInt::get(CI->getContext(), -CI->getValue());
+      } else if (auto *CF = dyn_cast<ConstantFP>(F)) {
+        if (CF->isNegative()) {
+          APFloat AF(CF->getValueAPF());
+          AF.changeSign();
+          Key = ConstantFP::get(CF->getContext(), AF);
+        }
+      }
+      auto &IDs = FactorTerms[Key];
+      if (!IDs.empty() && IDs.back() == ID)
+        continue;
+      IDs.push_back(ID);
+      if (Key != F)
+        ++NegativeCount[Key];
+      if (IDs.size() == 2)
+        Candidates.push_back(Key);
+    }
+    InvariantTerms += Term.Invariants == Term.Factors.size();
+  }
+  llvm::stable_sort(Candidates, [&](Value *A, Value *B) {
+    return FactorTerms[A].size() > FactorTerms[B].size();
+  });
+  for (unsigned I = 0; I < Candidates.size(); ++I) {
+    Value *First = Candidates[I];
+    const auto &IDs = FactorTerms[First];
+    SmallVector<Value *, 4> Group = {First};
+    for (unsigned J = I + 1; J < Candidates.size(); ++J) {
+      const auto &OtherIDs = FactorTerms[Candidates[J]];
+      if (OtherIDs.size() != IDs.size())
+        break;
+      if (IDs == OtherIDs)
+        Group.push_back(Candidates[J]);
+    }
+    unsigned MatchedInvariants = 0;
+    for (unsigned ID : IDs)
+      MatchedInvariants += Terms[ID].Invariants == Terms[ID].Factors.size();
+    bool OtherInvariant = InvariantTerms > MatchedInvariants;
+    if (!analyzeCommonFactorsProfit(Group, Terms, IDs, CurLoop, OtherInvariant)) {
+      if (Group.size() == 1)
+        continue;
+      Group.resize(1);
+      if (!analyzeCommonFactorsProfit(Group, Terms, IDs, CurLoop, OtherInvariant))
+        continue;
+    }
+    for (Value *F : Group) {
+      if (NegativeCount.lookup(F) > IDs.size() / 2) {
+        if (auto *CI = dyn_cast<ConstantInt>(F))
+          F = ConstantInt::get(CI->getContext(), -CI->getValue());
+        else if (auto *CF = dyn_cast<ConstantFP>(F)) {
+          APFloat AF(CF->getValueAPF());
+          AF.changeSign();
+          F = ConstantFP::get(CF->getContext(), AF);
+        }
+      }
+      BeneficialFactors.push_back(F);
+    }
+    return true;
+  }
+  return false;
+}
+
 /// Optimize a series of operands to an 'add' instruction.  This
 /// optimizes based on identities.  If it can be reduced to a single Value, it
 /// is returned, otherwise the Ops list is mutated as necessary.
 Value *ReassociatePass::OptimizeAdd(Instruction *I,
-                                    SmallVectorImpl<ValueEntry> &Ops) {
+                                    SmallVectorImpl<ValueEntry> &Ops,
+                                    LoopInfo *LI) {
   // Scan the operand lists looking for X and -X pairs.  If we find any, we
   // can simplify expressions like X+-X == 0 and X+~X ==-1.  While we're at it,
   // scan for any
@@ -1649,6 +1777,13 @@ Value *ReassociatePass::OptimizeAdd(Instruction *I,
 
   // If any factor occurred more than one time, we can pull it out.
   if (MaxOcc > 1) {
+    SmallVector<Value *, 4> BeneficialFactors;
+    if (LI)
+      if (Loop *CurLoop = LI->getLoopFor(I->getParent()))
+        if (!hasBenefitForLoop(Ops, CurLoop, BeneficialFactors))
+          return nullptr;
+    if (BeneficialFactors.empty())
+      BeneficialFactors.push_back(MaxOccVal);
     LLVM_DEBUG(dbgs() << "\nFACTORING [" << MaxOcc << "]: " << *MaxOccVal
                       << '\n');
     ++NumFactor;
@@ -1657,10 +1792,11 @@ Value *ReassociatePass::OptimizeAdd(Instruction *I,
     // this, we could otherwise run into situations where removing a factor
     // from an expression will drop a use of maxocc, and this can cause
     // RemoveFactorFromExpression on successive values to behave differently.
-    Instruction *DummyInst =
-        I->getType()->isIntOrIntVectorTy()
-            ? BinaryOperator::CreateAdd(MaxOccVal, MaxOccVal)
-            : BinaryOperator::CreateFAdd(MaxOccVal, MaxOccVal);
+    SmallVector<Instruction *, 4> DummyInsts;
+    for (Value *F : BeneficialFactors)
+      DummyInsts.push_back(I->getType()->isIntOrIntVectorTy()
+                               ? BinaryOperator::CreateAdd(F, F)
+                               : BinaryOperator::CreateFAdd(F, F));
 
     SmallVector<WeakTrackingVH, 4> NewMulOps;
     for (unsigned i = 0; i != Ops.size(); ++i) {
@@ -1670,7 +1806,7 @@ Value *ReassociatePass::OptimizeAdd(Instruction *I,
       if (!BOp)
         continue;
 
-      if (Value *V = RemoveFactorFromExpression(Ops[i].Op, MaxOccVal,
+      if (Value *V = RemoveFactorFromExpression(Ops[i].Op, BeneficialFactors,
                                                 I->getDebugLoc())) {
         // The factorized operand may occur several times.  Convert them all in
         // one fell swoop.
@@ -1686,7 +1822,8 @@ Value *ReassociatePass::OptimizeAdd(Instruction *I,
     }
 
     // No need for extra uses anymore.
-    DummyInst->deleteValue();
+    for (Instruction *Dummy : DummyInsts)
+      Dummy->deleteValue();
 
     unsigned NumAddedValues = NewMulOps.size();
     Value *V = EmitAddTreeOfValues(I, NewMulOps);
@@ -1700,7 +1837,13 @@ Value *ReassociatePass::OptimizeAdd(Instruction *I,
       RedoInsts.insert(VI);
 
     // Create the multiply.
-    Instruction *V2 = CreateMul(V, MaxOccVal, "reass.mul", I->getIterator(), I);
+    Value *Combined = BeneficialFactors.front();
+    for (Value *F : ArrayRef<Value *>(BeneficialFactors).drop_front()) {
+      auto *Mul = CreateMul(Combined, F, "benef.mul", I->getIterator(), I);
+      Mul->setDebugLoc(I->getDebugLoc());
+      Combined = Mul;
+    }
+    Instruction *V2 = CreateMul(V, Combined, "reass.mul", I->getIterator(), I);
     V2->setDebugLoc(I->getDebugLoc());
 
     // Rerun associate on the multiply in case the inner expression turned into
@@ -1897,7 +2040,8 @@ Value *ReassociatePass::OptimizeMul(BinaryOperator *I,
 }
 
 Value *ReassociatePass::OptimizeExpression(BinaryOperator *I,
-                                           SmallVectorImpl<ValueEntry> &Ops) {
+                                           SmallVectorImpl<ValueEntry> &Ops,
+                                           LoopInfo *LI) {
   // Now that we have the linearized expression tree, try to optimize it.
   // Start by folding any constants that we found.
   const DataLayout &DL = I->getDataLayout();
@@ -1951,7 +2095,7 @@ Value *ReassociatePass::OptimizeExpression(BinaryOperator *I,
 
   case Instruction::Add:
   case Instruction::FAdd:
-    if (Value *Result = OptimizeAdd(I, Ops))
+    if (Value *Result = OptimizeAdd(I, Ops, LI))
       return Result;
     break;
 
@@ -1963,7 +2107,7 @@ Value *ReassociatePass::OptimizeExpression(BinaryOperator *I,
   }
 
   if (Ops.size() != NumOps)
-    return OptimizeExpression(I, Ops);
+    return OptimizeExpression(I, Ops, LI);
   return nullptr;
 }
 
@@ -2148,7 +2292,7 @@ Instruction *ReassociatePass::canonicalizeNegFPConstants(Instruction *I) {
 
 /// Inspect and optimize the given instruction. Note that erasing
 /// instructions is not allowed.
-void ReassociatePass::OptimizeInst(Instruction *I) {
+void ReassociatePass::OptimizeInst(Instruction *I, LoopInfo *LI) {
   // Only consider operations that we understand.
   if (!isa<UnaryOperator>(I) && !isa<BinaryOperator>(I))
     return;
@@ -2286,10 +2430,10 @@ void ReassociatePass::OptimizeInst(Instruction *I) {
       cast<Instruction>(BO->user_back())->getOpcode() == Instruction::FSub)
     return;
 
-  ReassociateExpression(BO);
+  ReassociateExpression(BO, LI);
 }
 
-void ReassociatePass::ReassociateExpression(BinaryOperator *I) {
+void ReassociatePass::ReassociateExpression(BinaryOperator *I, LoopInfo *LI) {
   // First, walk the expression tree, linearizing the tree, collecting the
   // operand information.
   SmallVector<RepeatedValue, 8> Tree;
@@ -2312,7 +2456,7 @@ void ReassociatePass::ReassociateExpression(BinaryOperator *I) {
 
   // Now that we have the expression tree in a convenient
   // sorted form, optimize it globally if possible.
-  if (Value *V = OptimizeExpression(I, Ops)) {
+  if (Value *V = OptimizeExpression(I, Ops, LI)) {
     if (V == I)
       // Self-referential expression in unreachable code.
       return;
@@ -2551,7 +2695,11 @@ ReassociatePass::BuildPairMap(ReversePostOrderTraversal<Function *> &RPOT) {
   }
 }
 
-PreservedAnalyses ReassociatePass::run(Function &F, FunctionAnalysisManager &) {
+PreservedAnalyses ReassociatePass::run(Function &F,
+                                       FunctionAnalysisManager &AM) {
+  LoopInfo *LI = ReassocCommonFactorExtractionCheck
+                     ? &AM.getResult<LoopAnalysis>(F)
+                     : nullptr;
   // Get the functions basic blocks in Reverse Post Order. This order is used by
   // BuildRankMap to pre calculate ranks correctly. It also excludes dead basic
   // blocks (it has been seen that the analysis in this pass could hang when
@@ -2582,7 +2730,7 @@ PreservedAnalyses ReassociatePass::run(Function &F, FunctionAnalysisManager &) {
       if (isInstructionTriviallyDead(&*II)) {
         EraseInst(&*II++);
       } else {
-        OptimizeInst(&*II);
+        OptimizeInst(&*II, LI);
         assert(II->getParent() == &*BI && "Moved to a different block!");
         ++II;
       }
@@ -2610,7 +2758,7 @@ PreservedAnalyses ReassociatePass::run(Function &F, FunctionAnalysisManager &) {
       if (isInstructionTriviallyDead(I))
         EraseInst(I);
       else
-        OptimizeInst(I);
+        OptimizeInst(I, LI);
     }
   }
 

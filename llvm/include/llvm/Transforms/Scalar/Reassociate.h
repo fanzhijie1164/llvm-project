@@ -39,6 +39,8 @@ class BinaryOperator;
 class Function;
 class Instruction;
 class IRBuilderBase;
+class Loop;
+class LoopInfo;
 class Value;
 struct OverflowTracking;
 
@@ -103,14 +105,16 @@ private:
   void BuildRankMap(Function &F, ReversePostOrderTraversal<Function *> &RPOT);
   unsigned getRank(Value *V);
   void canonicalizeOperands(Instruction *I);
-  void ReassociateExpression(BinaryOperator *I);
+  void ReassociateExpression(BinaryOperator *I, LoopInfo *LI);
   void RewriteExprTree(BinaryOperator *I,
                        SmallVectorImpl<reassociate::ValueEntry> &Ops,
                        OverflowTracking Flags);
   Value *OptimizeExpression(BinaryOperator *I,
-                            SmallVectorImpl<reassociate::ValueEntry> &Ops);
+                            SmallVectorImpl<reassociate::ValueEntry> &Ops,
+                            LoopInfo *LI);
   Value *OptimizeAdd(Instruction *I,
-                     SmallVectorImpl<reassociate::ValueEntry> &Ops);
+                     SmallVectorImpl<reassociate::ValueEntry> &Ops,
+                     LoopInfo *LI);
   Value *OptimizeXor(Instruction *I,
                      SmallVectorImpl<reassociate::ValueEntry> &Ops);
   bool CombineXorOpnd(BasicBlock::iterator It, reassociate::XorOpnd *Opnd1,
@@ -122,10 +126,13 @@ private:
                                  SmallVectorImpl<reassociate::Factor> &Factors);
   Value *OptimizeMul(BinaryOperator *I,
                      SmallVectorImpl<reassociate::ValueEntry> &Ops);
-  Value *RemoveFactorFromExpression(Value *V, Value *Factor, DebugLoc DL);
+  Value *RemoveFactorFromExpression(Value *V, ArrayRef<Value *> Group,
+                                    DebugLoc DL);
+  bool hasBenefitForLoop(ArrayRef<reassociate::ValueEntry> Ops, Loop *CurLoop,
+                         SmallVectorImpl<Value *> &BeneficialFactors);
   void EraseInst(Instruction *I);
   void RecursivelyEraseDeadInsts(Instruction *I, OrderedSet &Insts);
-  void OptimizeInst(Instruction *I);
+  void OptimizeInst(Instruction *I, LoopInfo *LI);
   Instruction *canonicalizeNegFPConstantsForOp(Instruction *I, Instruction *Op,
                                                Value *OtherOp);
   Instruction *canonicalizeNegFPConstants(Instruction *I);
