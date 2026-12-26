@@ -113,3 +113,75 @@ exit:
 ; CHECK: [[JXY:%.*]] = mul i32 %j, [[XY]]
 ; CHECK: [[PLUS:%.*]] = add i32 [[JXY]], %z
 ; CHECK: mul i32 [[PLUS]], %i
+
+define double @contractable(double %a, double %b, double %c, i32 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %x = fmul fast double %a, %b
+  %y = fmul fast double %a, %c
+  %sum = fadd fast double %x, %y
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %n
+  br i1 %more, label %loop, label %exit
+exit:
+  ret double %sum
+}
+
+define double @plain_fp(double %a, double %b, double %c, i32 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %x = fmul double %a, %b
+  %y = fmul double %a, %c
+  %sum = fadd double %x, %y
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %n
+  br i1 %more, label %loop, label %exit
+exit:
+  ret double %sum
+}
+
+define double @no_contract(double %a, double %b, double %c, i32 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %x = fmul reassoc nsz double %a, %b
+  %y = fmul reassoc nsz double %a, %c
+  %sum = fadd reassoc nsz double %x, %y
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %n
+  br i1 %more, label %loop, label %exit
+exit:
+  ret double %sum
+}
+
+define <2 x double> @vector_fp(<2 x double> %a, <2 x double> %b, <2 x double> %c, i32 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %x = fmul reassoc nsz <2 x double> %a, %b
+  %y = fmul reassoc nsz <2 x double> %a, %c
+  %sum = fadd reassoc nsz <2 x double> %x, %y
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %n
+  br i1 %more, label %loop, label %exit
+exit:
+  ret <2 x double> %sum
+}
+; CHECK-LABEL: @contractable(
+; CHECK-COUNT-2: fmul fast double
+; CHECK: fadd fast double
+; CHECK-LABEL: @plain_fp(
+; CHECK-COUNT-2: fmul double
+; CHECK: fadd double
+; CHECK-LABEL: @no_contract(
+; CHECK: [[ADD:%.*]] = fadd reassoc nsz double %c, %b
+; CHECK: fmul reassoc nsz double [[ADD]], %a
+; CHECK-LABEL: @vector_fp(
+; CHECK: [[VADD:%.*]] = fadd reassoc nsz <2 x double> %c, %b
+; CHECK: fmul reassoc nsz <2 x double> [[VADD]], %a

@@ -41,7 +41,7 @@ class Function;
 class Instruction;
 class IRBuilderBase;
 class Loop;
-class LoopInfo;
+struct ReassociateContext;
 class Value;
 struct OverflowTracking;
 
@@ -106,16 +106,16 @@ private:
   void BuildRankMap(Function &F, ReversePostOrderTraversal<Function *> &RPOT);
   unsigned getRank(Value *V);
   void canonicalizeOperands(Instruction *I);
-  void ReassociateExpression(BinaryOperator *I, LoopInfo *LI);
+  void ReassociateExpression(BinaryOperator *I, ReassociateContext *Ctx);
   void RewriteExprTree(BinaryOperator *I,
                        SmallVectorImpl<reassociate::ValueEntry> &Ops,
                        OverflowTracking Flags);
   Value *OptimizeExpression(BinaryOperator *I,
                             SmallVectorImpl<reassociate::ValueEntry> &Ops,
-                            LoopInfo *LI);
+                            ReassociateContext *Ctx);
   Value *OptimizeAdd(Instruction *I,
                      SmallVectorImpl<reassociate::ValueEntry> &Ops,
-                     LoopInfo *LI);
+                     ReassociateContext *Ctx);
   Value *OptimizeXor(Instruction *I,
                      SmallVectorImpl<reassociate::ValueEntry> &Ops);
   bool CombineXorOpnd(BasicBlock::iterator It, reassociate::XorOpnd *Opnd1,
@@ -134,10 +134,11 @@ private:
     SmallPtrSet<Value *, 8> Products;
   };
   bool hasBenefitForLoop(ArrayRef<reassociate::ValueEntry> Ops, Loop *CurLoop,
-                         ExtractionPlan &Plan);
+                         ExtractionPlan &Plan, Instruction *Root,
+                         ReassociateContext &Ctx);
   void EraseInst(Instruction *I);
   void RecursivelyEraseDeadInsts(Instruction *I, OrderedSet &Insts);
-  void OptimizeInst(Instruction *I, LoopInfo *LI);
+  void OptimizeInst(Instruction *I, ReassociateContext *Ctx);
   Instruction *canonicalizeNegFPConstantsForOp(Instruction *I, Instruction *Op,
                                                Value *OtherOp);
   Instruction *canonicalizeNegFPConstants(Instruction *I);

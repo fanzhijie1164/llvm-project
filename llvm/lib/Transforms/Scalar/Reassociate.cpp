@@ -32,6 +32,7 @@
 #include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/GlobalsModRef.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Argument.h"
 #include "llvm/IR/BasicBlock.h"
@@ -61,7 +62,15 @@
 #include "llvm/Transforms/Utils/Local.h"
 #include <algorithm>
 #include <cassert>
+#include <optional>
 #include <utility>
+
+namespace llvm {
+struct ReassociateContext {
+  LoopInfo &LI;
+  TargetTransformInfo &TTI;
+};
+} // namespace llvm
 
 using namespace llvm;
 using namespace reassociate;
@@ -1546,8 +1555,8 @@ struct ProductTerm {
 static int64_t analyzeCommonFactorsProfit(ArrayRef<Value *> Group,
                                        ArrayRef<ProductTerm> Terms,
                                        ArrayRef<unsigned> TermIDs,
-                                       Loop *CurLoop, bool OtherInvariant) {
-  constexpr unsigned MulCost = 3, AddCost = 1;
+                                       Loop *CurLoop, bool OtherInvariant,
+                                       int64_t MulCost, int64_t AddCost) {
   auto Hoist = [](unsigned N) { return N ? N - 1 : 0; };
   unsigned GroupInvariants = 0;
   for (Value *F : Group)
@@ -1566,10 +1575,10 @@ static int64_t analyzeCommonFactorsProfit(ArrayRef<Value *> Group,
   }
   if (BeforeAdd == TermIDs.size())
     return 0;
-  unsigned BeforeSavings = BeforeMul * MulCost + Hoist(BeforeAdd) * AddCost;
+  int64_t BeforeSavings = BeforeMul * MulCost + Hoist(BeforeAdd) * AddCost;
   if (OtherInvariant && BeforeAdd)
     BeforeSavings += AddCost;
-  unsigned AfterSavings = ((TermIDs.size() - 1) * Group.size() + AfterMul) *
+  int64_t AfterSavings = ((TermIDs.size() - 1) * Group.size() + AfterMul) *
                               MulCost +
                           Hoist(AfterAdd) * AddCost;
   LLVM_DEBUG(dbgs() << "Common factor savings before/after extraction: "
@@ -1579,7 +1588,14 @@ static int64_t analyzeCommonFactorsProfit(ArrayRef<Value *> Group,
 
 bool ReassociatePass::hasBenefitForLoop(
     ArrayRef<ValueEntry> Ops, Loop *CurLoop,
-    ExtractionPlan &Plan) {
+    ExtractionPlan &Plan, Instruction *Root, ReassociateContext &Ctx) {
+  bool FP = Root->getOpcode() == Instruction::FAdd;
+  auto Cost = [&](unsigned Opcode, int64_t Fallback) {
+    auto C = Ctx.TTI.getArithmeticInstrCost(Opcode, Root->getType());
+    return C.isValid() && C.getValue() > 0 ? C.getValue() : Fallback;
+  };
+  int64_t MulCost = Cost(FP ? Instruction::FMul : Instruction::Mul, 3);
+  int64_t AddCost = Cost(Root->getOpcode(), 1);
   ++NumFactorChecks;
   SmallVector<ProductTerm, 8> Terms;
   DenseMap<Value *, SmallVector<unsigned, 4>> FactorTerms;
@@ -1592,6 +1608,9 @@ bool ReassociatePass::hasBenefitForLoop(
       InvariantTerms += CurLoop->isLoopInvariant(Op.Op);
       continue;
     }
+    // Leave contractable multiply-add pairs available to the backend.
+    if (FP && Root->hasAllowContract() && BO->hasAllowContract())
+      return false;
     unsigned ID = Terms.size();
     Terms.emplace_back();
     ProductTerm &Term = Terms.back();
@@ -1636,7 +1655,8 @@ bool ReassociatePass::hasBenefitForLoop(
     for (unsigned ID : IDs)
       MatchedInvariants += Terms[ID].Invariants == Terms[ID].Factors.size();
     int64_t Score = analyzeCommonFactorsProfit(
-        Group, Terms, IDs, CurLoop, InvariantTerms > MatchedInvariants);
+        Group, Terms, IDs, CurLoop, InvariantTerms > MatchedInvariants,
+        MulCost, AddCost);
     if (Score > Best || (Score >= 0 && Score == Best &&
                          Group.size() > BestGroup.size())) {
       Best = Score;
@@ -1692,7 +1712,7 @@ bool ReassociatePass::hasBenefitForLoop(
 /// is returned, otherwise the Ops list is mutated as necessary.
 Value *ReassociatePass::OptimizeAdd(Instruction *I,
                                     SmallVectorImpl<ValueEntry> &Ops,
-                                    LoopInfo *LI) {
+                                    ReassociateContext *Ctx) {
   // Scan the operand lists looking for X and -X pairs.  If we find any, we
   // can simplify expressions like X+-X == 0 and X+~X ==-1.  While we're at it,
   // scan for any
@@ -1849,8 +1869,8 @@ Value *ReassociatePass::OptimizeAdd(Instruction *I,
   // If any factor occurred more than one time, we can pull it out.
   if (MaxOcc > 1) {
     ExtractionPlan Plan;
-    Loop *CurLoop = LI ? LI->getLoopFor(I->getParent()) : nullptr;
-    if (CurLoop && !hasBenefitForLoop(Ops, CurLoop, Plan)) {
+    Loop *CurLoop = Ctx ? Ctx->LI.getLoopFor(I->getParent()) : nullptr;
+    if (CurLoop && !hasBenefitForLoop(Ops, CurLoop, Plan, I, *Ctx)) {
       ++NumFactorSkipped;
       LLVM_DEBUG(dbgs() << "Skip loop factoring: " << *I << '\n');
       return nullptr;
@@ -2116,7 +2136,7 @@ Value *ReassociatePass::OptimizeMul(BinaryOperator *I,
 
 Value *ReassociatePass::OptimizeExpression(BinaryOperator *I,
                                            SmallVectorImpl<ValueEntry> &Ops,
-                                           LoopInfo *LI) {
+                                           ReassociateContext *Ctx) {
   // Now that we have the linearized expression tree, try to optimize it.
   // Start by folding any constants that we found.
   const DataLayout &DL = I->getDataLayout();
@@ -2170,7 +2190,7 @@ Value *ReassociatePass::OptimizeExpression(BinaryOperator *I,
 
   case Instruction::Add:
   case Instruction::FAdd:
-    if (Value *Result = OptimizeAdd(I, Ops, LI))
+    if (Value *Result = OptimizeAdd(I, Ops, Ctx))
       return Result;
     break;
 
@@ -2182,7 +2202,7 @@ Value *ReassociatePass::OptimizeExpression(BinaryOperator *I,
   }
 
   if (Ops.size() != NumOps)
-    return OptimizeExpression(I, Ops, LI);
+    return OptimizeExpression(I, Ops, Ctx);
   return nullptr;
 }
 
@@ -2367,7 +2387,7 @@ Instruction *ReassociatePass::canonicalizeNegFPConstants(Instruction *I) {
 
 /// Inspect and optimize the given instruction. Note that erasing
 /// instructions is not allowed.
-void ReassociatePass::OptimizeInst(Instruction *I, LoopInfo *LI) {
+void ReassociatePass::OptimizeInst(Instruction *I, ReassociateContext *Ctx) {
   // Only consider operations that we understand.
   if (!isa<UnaryOperator>(I) && !isa<BinaryOperator>(I))
     return;
@@ -2505,10 +2525,10 @@ void ReassociatePass::OptimizeInst(Instruction *I, LoopInfo *LI) {
       cast<Instruction>(BO->user_back())->getOpcode() == Instruction::FSub)
     return;
 
-  ReassociateExpression(BO, LI);
+  ReassociateExpression(BO, Ctx);
 }
 
-void ReassociatePass::ReassociateExpression(BinaryOperator *I, LoopInfo *LI) {
+void ReassociatePass::ReassociateExpression(BinaryOperator *I, ReassociateContext *Ctx) {
   // First, walk the expression tree, linearizing the tree, collecting the
   // operand information.
   SmallVector<RepeatedValue, 8> Tree;
@@ -2531,7 +2551,7 @@ void ReassociatePass::ReassociateExpression(BinaryOperator *I, LoopInfo *LI) {
 
   // Now that we have the expression tree in a convenient
   // sorted form, optimize it globally if possible.
-  if (Value *V = OptimizeExpression(I, Ops, LI)) {
+  if (Value *V = OptimizeExpression(I, Ops, Ctx)) {
     if (V == I)
       // Self-referential expression in unreachable code.
       return;
@@ -2772,9 +2792,11 @@ ReassociatePass::BuildPairMap(ReversePostOrderTraversal<Function *> &RPOT) {
 
 PreservedAnalyses ReassociatePass::run(Function &F,
                                        FunctionAnalysisManager &AM) {
-  LoopInfo *LI = ReassocCommonFactorExtractionCheck
-                     ? &AM.getResult<LoopAnalysis>(F)
-                     : nullptr;
+  std::optional<ReassociateContext> Context;
+  if (ReassocCommonFactorExtractionCheck)
+    Context.emplace(ReassociateContext{AM.getResult<LoopAnalysis>(F),
+                                       AM.getResult<TargetIRAnalysis>(F)});
+  auto *Ctx = Context ? &*Context : nullptr;
   // Get the functions basic blocks in Reverse Post Order. This order is used by
   // BuildRankMap to pre calculate ranks correctly. It also excludes dead basic
   // blocks (it has been seen that the analysis in this pass could hang when
@@ -2805,7 +2827,7 @@ PreservedAnalyses ReassociatePass::run(Function &F,
       if (isInstructionTriviallyDead(&*II)) {
         EraseInst(&*II++);
       } else {
-        OptimizeInst(&*II, LI);
+        OptimizeInst(&*II, Ctx);
         assert(II->getParent() == &*BI && "Moved to a different block!");
         ++II;
       }
@@ -2833,7 +2855,7 @@ PreservedAnalyses ReassociatePass::run(Function &F,
       if (isInstructionTriviallyDead(I))
         EraseInst(I);
       else
-        OptimizeInst(I, LI);
+        OptimizeInst(I, Ctx);
     }
   }
 
@@ -2873,6 +2895,7 @@ public:
       DummyFAM.registerPass([] { return PassInstrumentationAnalysis(); });
       DummyFAM.registerPass([] { return DominatorTreeAnalysis(); });
       DummyFAM.registerPass([] { return LoopAnalysis(); });
+      DummyFAM.registerPass([] { return TargetIRAnalysis(); });
     }
     auto PA = Impl.run(F, DummyFAM);
     return !PA.areAllPreserved();
