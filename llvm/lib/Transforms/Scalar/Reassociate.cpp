@@ -1543,7 +1543,7 @@ struct ProductTerm {
 };
 } // end anonymous namespace
 
-static bool analyzeCommonFactorsProfit(ArrayRef<Value *> Group,
+static int64_t analyzeCommonFactorsProfit(ArrayRef<Value *> Group,
                                        ArrayRef<ProductTerm> Terms,
                                        ArrayRef<unsigned> TermIDs,
                                        Loop *CurLoop, bool OtherInvariant) {
@@ -1557,7 +1557,7 @@ static bool analyzeCommonFactorsProfit(ArrayRef<Value *> Group,
   for (unsigned ID : TermIDs) {
     const ProductTerm &Term = Terms[ID];
     if (Term.Factors.size() <= Group.size())
-      return false;
+      return -1;
     BeforeMul += Hoist(Term.Invariants);
     BeforeAdd += Term.Invariants == Term.Factors.size();
     unsigned Remaining = Term.Invariants - GroupInvariants;
@@ -1565,7 +1565,7 @@ static bool analyzeCommonFactorsProfit(ArrayRef<Value *> Group,
     AfterAdd += Remaining == Term.Factors.size() - Group.size();
   }
   if (BeforeAdd == TermIDs.size())
-    return true;
+    return 0;
   unsigned BeforeSavings = BeforeMul * MulCost + Hoist(BeforeAdd) * AddCost;
   if (OtherInvariant && BeforeAdd)
     BeforeSavings += AddCost;
@@ -1574,7 +1574,7 @@ static bool analyzeCommonFactorsProfit(ArrayRef<Value *> Group,
                           Hoist(AfterAdd) * AddCost;
   LLVM_DEBUG(dbgs() << "Common factor savings before/after extraction: "
                     << BeforeSavings << " / " << AfterSavings << '\n');
-  return AfterSavings >= BeforeSavings;
+  return int64_t(AfterSavings) - BeforeSavings;
 }
 
 bool ReassociatePass::hasBenefitForLoop(
@@ -1624,47 +1624,67 @@ bool ReassociatePass::hasBenefitForLoop(
   llvm::stable_sort(Candidates, [&](Value *A, Value *B) {
     return FactorTerms[A].size() > FactorTerms[B].size();
   });
+  // Bound the quadratic intersection search. Keep the most frequent
+  // candidates, preserving discovery order for ties.
+  if (Candidates.size() > 32)
+    Candidates.resize(32);
+  int64_t Best = -1;
+  SmallVector<unsigned, 8> BestIDs;
+  SmallVector<Value *, 4> BestGroup;
+  auto Consider = [&](ArrayRef<Value *> Group, ArrayRef<unsigned> IDs) {
+    unsigned MatchedInvariants = 0;
+    for (unsigned ID : IDs)
+      MatchedInvariants += Terms[ID].Invariants == Terms[ID].Factors.size();
+    int64_t Score = analyzeCommonFactorsProfit(
+        Group, Terms, IDs, CurLoop, InvariantTerms > MatchedInvariants);
+    if (Score > Best || (Score >= 0 && Score == Best &&
+                         Group.size() > BestGroup.size())) {
+      Best = Score;
+      BestIDs.assign(IDs.begin(), IDs.end());
+      BestGroup.assign(Group.begin(), Group.end());
+    }
+  };
   for (unsigned I = 0; I < Candidates.size(); ++I) {
     Value *First = Candidates[I];
     const auto &IDs = FactorTerms[First];
     SmallVector<Value *, 4> Group = {First};
+    Consider(Group, IDs);
     for (unsigned J = I + 1; J < Candidates.size(); ++J) {
-      const auto &OtherIDs = FactorTerms[Candidates[J]];
-      if (OtherIDs.size() != IDs.size())
-        break;
-      if (IDs == OtherIDs)
-        Group.push_back(Candidates[J]);
-    }
-    unsigned MatchedInvariants = 0;
-    for (unsigned ID : IDs)
-      MatchedInvariants += Terms[ID].Invariants == Terms[ID].Factors.size();
-    bool OtherInvariant = InvariantTerms > MatchedInvariants;
-    if (!analyzeCommonFactorsProfit(Group, Terms, IDs, CurLoop, OtherInvariant)) {
-      if (Group.size() == 1)
+      Value *Other = Candidates[J];
+      const auto &OtherIDs = FactorTerms[Other];
+      if (IDs == OtherIDs) {
+        Group.push_back(Other);
         continue;
-      Group.resize(1);
-      if (!analyzeCommonFactorsProfit(Group, Terms, IDs, CurLoop, OtherInvariant))
-        continue;
-    }
-    for (Value *F : Group) {
-      if (NegativeCount.lookup(F) > IDs.size() / 2) {
-        if (auto *CI = dyn_cast<ConstantInt>(F))
-          F = ConstantInt::get(CI->getContext(), -CI->getValue());
-        else if (auto *CF = dyn_cast<ConstantFP>(F)) {
-          APFloat AF(CF->getValueAPF());
-          AF.changeSign();
-          F = ConstantFP::get(CF->getContext(), AF);
-        }
       }
-      Plan.Factors.push_back(F);
+      SmallVector<unsigned, 8> Common;
+      std::set_intersection(IDs.begin(), IDs.end(), OtherIDs.begin(),
+                            OtherIDs.end(), std::back_inserter(Common));
+      if (Common.size() >= 2)
+        Consider({First, Other}, Common);
     }
-    for (unsigned ID : IDs)
-      Plan.Products.insert(Terms[ID].Product);
-    LLVM_DEBUG(dbgs() << "Selected " << Group.size() << " factors across "
-                      << Plan.Products.size() << " products\n");
-    return Plan.Products.size() >= 2;
+    if (Group.size() > 1)
+      Consider(Group, IDs);
   }
-  return false;
+  if (Best < 0)
+    return false;
+  for (Value *F : BestGroup) {
+    if (NegativeCount.lookup(F) > FactorTerms[F].size() / 2) {
+      if (auto *CI = dyn_cast<ConstantInt>(F))
+        F = ConstantInt::get(CI->getContext(), -CI->getValue());
+      else if (auto *CF = dyn_cast<ConstantFP>(F)) {
+        APFloat AF(CF->getValueAPF());
+        AF.changeSign();
+        F = ConstantFP::get(CF->getContext(), AF);
+      }
+    }
+    Plan.Factors.push_back(F);
+  }
+  for (unsigned ID : BestIDs)
+    Plan.Products.insert(Terms[ID].Product);
+  LLVM_DEBUG(dbgs() << "Selected " << BestGroup.size() << " factors across "
+                    << Plan.Products.size() << " products, savings " << Best
+                    << '\n');
+  return Plan.Products.size() >= 2;
 }
 
 /// Optimize a series of operands to an 'add' instruction.  This

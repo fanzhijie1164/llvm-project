@@ -84,6 +84,32 @@ exit:
 }
 ; CHECK-LABEL: define i32 @extract_mixed_sign(
 ; CHECK: %neg = sub i32 0, %x
-; CHECK: %reass.add = add i32 %y, %neg
-; CHECK: %benef.mul = mul i32 %reass.add, 5
-; CHECK: %reass.mul = mul i32 %benef.mul, %i
+; CHECK: [[SUM:%.*]] = add i32 %y, %neg
+; CHECK: [[SCALED:%.*]] = mul i32 [[SUM]], 5
+; CHECK: [[RESULT:%.*]] = mul i32 [[SCALED]], %i
+
+define i32 @overlap(i32 %x, i32 %y, i32 %z, i32 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %j = phi i32 [ 2, %entry ], [ %step, %loop ]
+  %ix = mul i32 %i, %x
+  %ixj = mul i32 %ix, %j
+  %iy = mul i32 %i, %y
+  %iyj = mul i32 %iy, %j
+  %iz = mul i32 %i, %z
+  %s = add i32 %ixj, %iyj
+  %res = add i32 %s, %iz
+  %next = add i32 %i, 1
+  %step = add i32 %j, 3
+  %more = icmp ult i32 %next, %n
+  br i1 %more, label %loop, label %exit
+exit:
+  ret i32 %res
+}
+; CHECK-LABEL: @overlap(
+; CHECK: [[XY:%.*]] = add i32 %y, %x
+; CHECK: [[JXY:%.*]] = mul i32 %j, [[XY]]
+; CHECK: [[PLUS:%.*]] = add i32 [[JXY]], %z
+; CHECK: mul i32 [[PLUS]], %i
