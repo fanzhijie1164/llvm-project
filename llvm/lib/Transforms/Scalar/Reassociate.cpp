@@ -30,11 +30,11 @@
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/BasicAliasAnalysis.h"
-#include "llvm/Analysis/ScalarEvolution.h"
-#include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/GlobalsModRef.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ScalarEvolution.h"
+#include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Argument.h"
@@ -1147,7 +1147,7 @@ Value *ReassociatePass::RemoveFactorFromExpression(Value *V,
     for (unsigned i = 0, e = Factors.size(); i != e; ++i) {
       if (Factors[i].Op == Factor) {
         FoundFactor = true;
-        Factors.erase(Factors.begin()+i);
+        Factors.erase(Factors.begin() + i);
         break;
       }
 
@@ -1156,7 +1156,7 @@ Value *ReassociatePass::RemoveFactorFromExpression(Value *V,
         if (ConstantInt *FC2 = dyn_cast<ConstantInt>(Factors[i].Op))
           if (FC1->getValue() == -FC2->getValue()) {
             FoundFactor = NeedsNegate = true;
-            Factors.erase(Factors.begin()+i);
+            Factors.erase(Factors.begin() + i);
             break;
           }
       } else if (ConstantFP *FC1 = dyn_cast<ConstantFP>(Factor)) {
@@ -1192,13 +1192,13 @@ Value *ReassociatePass::RemoveFactorFromExpression(Value *V,
       unsigned Index = 0;
       for (; Index != Factors.size(); ++Index) {
         Value *Op = Factors[Index].Op;
-        if (Op == Factor || (Negated && Op == Negated)) {
+        if ((Op == Factor || Op == Negated) &&
+            !llvm::is_contained(Matches, Index)) {
           NeedsNegate ^= Op != Factor;
           break;
         }
       }
-      if (Index == Factors.size() || Factors.size() == Group.size() ||
-          llvm::is_contained(Matches, Index)) {
+      if (Index == Factors.size() || Factors.size() <= Group.size()) {
         RewriteExprTree(BO, Factors, Flags);
         return nullptr;
       }
@@ -1557,11 +1557,11 @@ struct ProductTerm {
 } // end anonymous namespace
 
 static int64_t analyzeCommonFactorsProfit(ArrayRef<Value *> Group,
-                                       ArrayRef<ProductTerm> Terms,
-                                       ArrayRef<unsigned> TermIDs,
-                                       Loop *CurLoop, bool OtherInvariant,
-                                       int64_t MulCost, int64_t AddCost,
-                                       const ReassociateContext &Ctx) {
+                                          ArrayRef<ProductTerm> Terms,
+                                          ArrayRef<unsigned> TermIDs,
+                                          Loop *CurLoop, bool OtherInvariant,
+                                          int64_t MulCost, int64_t AddCost,
+                                          const ReassociateContext &Ctx) {
   auto Hoist = [](unsigned N) { return N ? N - 1 : 0; };
   unsigned GroupInvariants = 0;
   for (Value *F : Group)
@@ -1583,9 +1583,9 @@ static int64_t analyzeCommonFactorsProfit(ArrayRef<Value *> Group,
   int64_t BeforeSavings = BeforeMul * MulCost + Hoist(BeforeAdd) * AddCost;
   if (OtherInvariant && BeforeAdd)
     BeforeSavings += AddCost;
-  int64_t AfterSavings = ((TermIDs.size() - 1) * Group.size() + AfterMul) *
-                              MulCost +
-                          Hoist(AfterAdd) * AddCost;
+  int64_t AfterSavings =
+      ((TermIDs.size() - 1) * Group.size() + AfterMul) * MulCost +
+      Hoist(AfterAdd) * AddCost;
   LLVM_DEBUG(dbgs() << "Common factor savings before/after extraction: "
                     << BeforeSavings << " / " << AfterSavings << '\n');
   // Each eliminated multiply saves work on every iteration. Hoisting
@@ -1603,9 +1603,8 @@ static int64_t analyzeCommonFactorsProfit(ArrayRef<Value *> Group,
   // Account for invariant products that can also cross the outer loop.
   // Normalize an unknown outer trip count to the steady-state cost.
   auto OuterCount = [&](ArrayRef<Value *> Factors) -> unsigned {
-    return llvm::count_if(Factors, [&](Value *V) {
-      return Parent->isLoopInvariant(V);
-    });
+    return llvm::count_if(Factors,
+                          [&](Value *V) { return Parent->isLoopInvariant(V); });
   };
   unsigned Shared = OuterCount(Group);
   int64_t Delta = Hoist(Shared);
@@ -1619,9 +1618,9 @@ static int64_t analyzeCommonFactorsProfit(ArrayRef<Value *> Group,
   return Savings * OuterTrips + (OuterTrips - 1) * Delta * MulCost;
 }
 
-bool ReassociatePass::hasBenefitForLoop(
-    ArrayRef<ValueEntry> Ops, Loop *CurLoop,
-    ExtractionPlan &Plan, Instruction *Root, ReassociateContext &Ctx) {
+bool ReassociatePass::hasBenefitForLoop(ArrayRef<ValueEntry> Ops, Loop *CurLoop,
+                                        ExtractionPlan &Plan, Instruction *Root,
+                                        ReassociateContext &Ctx) {
   bool FP = Root->getOpcode() == Instruction::FAdd;
   auto Cost = [&](unsigned Opcode, int64_t Fallback) {
     auto C = Ctx.TTI.getArithmeticInstrCost(Opcode, Root->getType());
@@ -1630,6 +1629,9 @@ bool ReassociatePass::hasBenefitForLoop(
   int64_t MulCost = Cost(FP ? Instruction::FMul : Instruction::Mul, 3);
   int64_t AddCost = Cost(Root->getOpcode(), 1);
   ++NumFactorChecks;
+  // Bound storage for candidate intersections on generated expressions.
+  if (Ops.size() > 1024)
+    return false;
   SmallVector<ProductTerm, 8> Terms;
   DenseMap<Value *, SmallVector<unsigned, 4>> FactorTerms;
   DenseMap<Value *, unsigned> NegativeCount;
@@ -1680,6 +1682,12 @@ bool ReassociatePass::hasBenefitForLoop(
   // candidates, preserving discovery order for ties.
   if (Candidates.size() > 32)
     Candidates.resize(32);
+  struct Choice {
+    SmallVector<Value *, 4> Factors;
+    SmallVector<unsigned, 8> IDs;
+    int64_t Score;
+  };
+  SmallVector<Choice, 8> Choices;
   int64_t Best = -1;
   SmallVector<unsigned, 8> BestIDs;
   SmallVector<Value *, 4> BestGroup;
@@ -1688,20 +1696,28 @@ bool ReassociatePass::hasBenefitForLoop(
     for (unsigned ID : IDs)
       MatchedInvariants += Terms[ID].Invariants == Terms[ID].Factors.size();
     int64_t Score = analyzeCommonFactorsProfit(
-        Group, Terms, IDs, CurLoop, InvariantTerms > MatchedInvariants,
-        MulCost, AddCost, Ctx);
-    if (Score > Best || (Score >= 0 && Score == Best &&
-                         Group.size() > BestGroup.size())) {
-      Best = Score;
-      BestIDs.assign(IDs.begin(), IDs.end());
-      BestGroup.assign(Group.begin(), Group.end());
-    }
+        Group, Terms, IDs, CurLoop, InvariantTerms > MatchedInvariants, MulCost,
+        AddCost, Ctx);
+    if (Score >= 0)
+      Choices.push_back({SmallVector<Value *, 4>(Group),
+                         SmallVector<unsigned, 8>(IDs), Score});
   };
   for (unsigned I = 0; I < Candidates.size(); ++I) {
     Value *First = Candidates[I];
     const auto &IDs = FactorTerms[First];
     SmallVector<Value *, 4> Group = {First};
     Consider(Group, IDs);
+    // Each occurrence requires a distinct leaf in every selected product.
+    if (!isa<Constant>(First)) {
+      unsigned Power = 8;
+      for (unsigned ID : IDs)
+        Power =
+            std::min<unsigned>(Power, llvm::count(Terms[ID].Factors, First));
+      if (Power > 1) {
+        Group.resize(Power, First);
+        Consider(Group, IDs);
+      }
+    }
     for (unsigned J = I + 1; J < Candidates.size(); ++J) {
       Value *Other = Candidates[J];
       const auto &OtherIDs = FactorTerms[Other];
@@ -1717,6 +1733,31 @@ bool ReassociatePass::hasBenefitForLoop(
     }
     if (Group.size() > 1)
       Consider(Group, IDs);
+  }
+  // Look ahead one independent step. Recompute the actual second plan
+  // after rewriting, since ranks and invariant terms may have changed.
+  llvm::stable_sort(Choices, [](const Choice &A, const Choice &B) {
+    if (A.Score != B.Score)
+      return A.Score > B.Score;
+    return A.Factors.size() > B.Factors.size();
+  });
+  if (Choices.size() > 16)
+    Choices.resize(16);
+  for (const Choice &First : Choices) {
+    int64_t Total = First.Score;
+    for (const Choice &Next : Choices) {
+      if (llvm::none_of(First.IDs, [&](unsigned ID) {
+            return llvm::binary_search(Next.IDs, ID);
+          })) {
+        Total += Next.Score;
+        break;
+      }
+    }
+    if (Total > Best) {
+      Best = Total;
+      BestIDs = First.IDs;
+      BestGroup = First.Factors;
+    }
   }
   if (Best < 0)
     return false;
@@ -1738,6 +1779,56 @@ bool ReassociatePass::hasBenefitForLoop(
                     << Plan.Products.size() << " products, savings " << Best
                     << '\n');
   return Plan.Products.size() >= 2;
+}
+
+// Factor two distinct integer coefficients only when the target estimates
+// that the scaled sum is no more expensive. Build fresh wrapping operations:
+// the original products' no-wrap guarantees need not hold for the new sum.
+static Value *factorIntegerGCD(Instruction *Root, ArrayRef<ValueEntry> Ops,
+                               Loop *L, TargetTransformInfo &TTI) {
+  if (Ops.size() != 2 || !Root->getType()->isIntegerTy())
+    return nullptr;
+  Value *Vars[2];
+  ConstantInt *Coeffs[2];
+  for (unsigned I = 0; I != 2; ++I) {
+    auto *Mul = isReassociableOp(Ops[I].Op, Instruction::Mul);
+    if (!Mul)
+      return nullptr;
+    Coeffs[I] = dyn_cast<ConstantInt>(Mul->getOperand(1));
+    Vars[I] = Mul->getOperand(0);
+    if (!Coeffs[I] || Coeffs[I]->isZero() || Coeffs[I]->isMinValue(true) ||
+        L->isLoopInvariant(Vars[I]))
+      return nullptr;
+  }
+  APInt A = Coeffs[0]->getValue(), B = Coeffs[1]->getValue();
+  APInt G = APIntOps::GreatestCommonDivisor(A.abs(), B.abs());
+  if (G.isOne())
+    return nullptr;
+  if ((G == A.abs() && A.isNegative()) || (G == B.abs() && B.isNegative()))
+    G = -G;
+  auto Cost = [&](const APInt &C) -> InstructionCost {
+    if (C.isOne())
+      return 0;
+    auto *K = ConstantInt::get(Root->getContext(), C);
+    return TTI.getArithmeticInstrCost(Instruction::Mul, Root->getType(),
+                                      TTI::TCK_RecipThroughput, {},
+                                      TTI.getOperandInfo(K));
+  };
+  APInt Q[] = {A.sdiv(G), B.sdiv(G)};
+  auto Before = Cost(A) + Cost(B);
+  auto After = Cost(G) + Cost(Q[0]) + Cost(Q[1]);
+  if (!Before.isValid() || !After.isValid() || After > Before)
+    return nullptr;
+  IRBuilder<> Builder(Root);
+  Builder.SetCurrentDebugLocation(Root->getDebugLoc());
+  for (unsigned I = 0; I != 2; ++I)
+    if (!Q[I].isOne())
+      Vars[I] = Builder.CreateMul(
+          Vars[I], ConstantInt::get(Root->getContext(), Q[I]), "factor.scale");
+  Value *Sum = Builder.CreateAdd(Vars[0], Vars[1], "factor.sum");
+  ++NumFactor;
+  return Builder.CreateMul(Sum, ConstantInt::get(Root->getContext(), G),
+                           "factor.gcd");
 }
 
 /// Optimize a series of operands to an 'add' instruction.  This
@@ -1898,6 +1989,11 @@ Value *ReassociatePass::OptimizeAdd(Instruction *I,
       }
     }
   }
+
+  if (Ctx && MaxOcc == 1 && I->getOpcode() == Instruction::Add)
+    if (Loop *L = Ctx->LI.getLoopFor(I->getParent()))
+      if (Value *V = factorIntegerGCD(I, Ops, L, Ctx->TTI))
+        return V;
 
   // If any factor occurred more than one time, we can pull it out.
   if (MaxOcc > 1) {
@@ -2561,7 +2657,8 @@ void ReassociatePass::OptimizeInst(Instruction *I, ReassociateContext *Ctx) {
   ReassociateExpression(BO, Ctx);
 }
 
-void ReassociatePass::ReassociateExpression(BinaryOperator *I, ReassociateContext *Ctx) {
+void ReassociatePass::ReassociateExpression(BinaryOperator *I,
+                                            ReassociateContext *Ctx) {
   // First, walk the expression tree, linearizing the tree, collecting the
   // operand information.
   SmallVector<RepeatedValue, 8> Tree;
@@ -2828,7 +2925,8 @@ PreservedAnalyses ReassociatePass::run(Function &F,
   std::optional<ReassociateContext> Context;
   if (ReassocCommonFactorExtractionCheck) {
     Context.emplace(ReassociateContext{AM.getResult<LoopAnalysis>(F),
-                                       AM.getResult<TargetIRAnalysis>(F), {}});
+                                       AM.getResult<TargetIRAnalysis>(F),
+                                       DenseMap<const Loop *, unsigned>()});
     // Snapshot trip counts before reassociation changes the analyzed IR.
     if (!Context->LI.empty()) {
       auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);

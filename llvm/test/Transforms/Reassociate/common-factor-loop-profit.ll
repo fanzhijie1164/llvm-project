@@ -222,3 +222,45 @@ exit:
 ; LICM: inner:
 ; LICM: [[AI:%.*]] = mul i32 %i, %a
 ; LICM: add i32 [[SUM]], [[AI]]
+
+define i32 @gcd_loop(i32 %x, i32 %y, i32 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %j = phi i32 [ %x, %entry ], [ %step, %loop ]
+  %a = mul i32 %i, -6
+  %b = mul i32 %j, 12
+  %sum = add i32 %a, %b
+  %next = add i32 %i, 1
+  %step = add i32 %j, %y
+  %more = icmp ult i32 %next, %n
+  br i1 %more, label %loop, label %exit
+exit:
+  ret i32 %sum
+}
+
+define i32 @repeated(i32 %x, i32 %y, i32 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %a = mul i32 %x, %i
+  %b = mul i32 %a, %i
+  %c = mul i32 %y, %i
+  %d = mul i32 %c, %i
+  %sum = add i32 %b, %d
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %n
+  br i1 %more, label %loop, label %exit
+exit:
+  ret i32 %sum
+}
+; CHECK-LABEL: @gcd_loop(
+; CHECK: [[Q:%.*]] = mul i32 %j, -2
+; CHECK: [[S:%.*]] = add i32 [[Q]], %i
+; CHECK: mul i32 [[S]], -6
+; CHECK-LABEL: @repeated(
+; CHECK: [[XY:%.*]] = add i32 %y, %x
+; CHECK: [[SQ:%.*]] = mul i32 %i, %i
+; CHECK: mul i32 [[SQ]], [[XY]]
